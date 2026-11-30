@@ -147,7 +147,7 @@ function new_room(cfg, backend, opts = {}) {
 				last_spoke: -1,						// Value of message_count when this model last spoke.
 				last_floor: -1,						// Value of floor_count when this model last had the floor (spoke, passed or failed).
 				turns: 0,
-				preview_count: 0,					// Private previews drawn so far, for MAX_PREVIEWS.
+				previews: [],						// Private previews drawn so far (the images), up to MAX_PREVIEWS.
 				cost: 0,
 				cost_known: true,
 				usage: {input: 0, cache_read: 0, cache_write: 0, output: 0},
@@ -575,21 +575,6 @@ const room_prototype = {
 			}
 			return blocks;
 		}
-		if (entry.kind === "preview") {
-
-			// Private previews from render_svg: only the model that drew them ever sees them.
-
-			if (entry.author !== me.name) {
-				return "";
-			}
-			let blocks = [];
-			for (let im of entry.images) {
-				let where = im.folder === "shared" ? "the shared folder" : "your private folder";
-				blocks.push({type: "text", text: `<notice>Your preview of ${im.source} in ${where}, as it was when you asked. Only you see this; nothing was posted to the room:</notice>`});
-				blocks.push({type: "image", source: {type: "base64", media_type: im.media_type, data: im.data}});
-			}
-			return blocks;
-		}
 		if (entry.kind === "library") {
 
 			// Items opened from the library, posted after the turn that opened them. The opener
@@ -657,6 +642,7 @@ const room_prototype = {
 					flush();
 					messages.push({role: "assistant", content: step.blocks});
 					tool_results = step.tool_results.slice();
+					parts.push(...preview_blocks((step.previews || []).map(n => me.previews[n - 1])));
 				}
 			} else {
 				let r = this.render_for(entry, me);
@@ -763,7 +749,7 @@ const room_prototype = {
 			}
 
 			conversation.push({role: "assistant", content: step.blocks});
-			conversation.push({role: "user", content: step.tool_results.map(tool_result_block)});
+			conversation.push({role: "user", content: step.tool_results.map(tool_result_block).concat(preview_blocks(step.previews))});
 		}
 
 		if (steps.length > 0) {
@@ -946,7 +932,7 @@ const room_prototype = {
 			tool_results: [],
 			tool_ops: [],
 			renders: [],						// Drawings from render_svg, posted after the turn.
-			previews: [],						// Private previews from render_svg, shown to their author after the turn.
+			previews: [],						// Private previews from render_svg, sent to their author right after this step's tool results.
 			zooms: [],							// Closer looks from zoom_image, posted after the turn.
 			library: [],						// Items opened from the library, likewise.
 			pass: false,
@@ -1039,6 +1025,9 @@ const room_prototype = {
 				step.tool_ops.push({tool: t.name, summary: r.summary, is_error: r.is_error});
 				step.tool_results.push({tool_use_id: t.id, content: r.content, is_error: r.is_error});
 				this.append({kind: "tool_op", author: p.name, tool: t.name, summary: r.summary, is_error: r.is_error, announce: ""});
+				if (r.preview) {						// For the host's records; the models never see this entry.
+					this.append({kind: "preview", author: p.name, images: [r.preview]});
+				}
 			} else if ((FILE_TOOL_NAMES.includes(t.name) && p.storage) || UTILITY_TOOL_NAMES.includes(t.name)) {
 				used_tools = true;
 				let r;
@@ -1087,7 +1076,7 @@ const room_prototype = {
 			return fail("There's no shared folder in this room.");
 		}
 		let preview = input.preview === true;
-		if (preview && p.preview_count >= MAX_PREVIEWS) {
+		if (preview && p.previews.length >= MAX_PREVIEWS) {
 			return fail(`You've already had ${MAX_PREVIEWS} previews this session, which is the limit. Rendering without preview still works, and shows the room.`);
 		}
 		if (!preview && this.render_count >= MAX_RENDERS) {
@@ -1107,17 +1096,21 @@ const room_prototype = {
 			return fail(`${file.name} couldn't be drawn: ${String(error?.message || error)}`);
 		}
 
-		// A preview is for its author alone: no image number, since those are the room's, and
+		// A preview is for its author alone, and reaches it straight away: the image follows this
+		// step's tool results, in the same message (see preview_blocks), so it can look, fix the
+		// file and try again before it speaks. No image number, since those are the room's, and
 		// nothing to zoom into later.
 
 		if (preview) {
-			let n = ++p.preview_count;
-			step.previews.push(Object.assign(image, {number: n, source: file.name, folder}));
-			let mine = MAX_PREVIEWS - n;
+			Object.assign(image, {number: p.previews.length + 1, source: file.name, folder});
+			p.previews.push(image);
+			step.previews.push(image);
+			let mine = MAX_PREVIEWS - p.previews.length;
 			return {
-				content: `Drew a private preview of ${file.name}${in_folder} (${image.width}x${image.height}). Only you will see it, at the start of your next turn; nothing is posted to the room, and the others aren't told. To show the room, call render_svg again without preview. ${mine === 0 ? "That was your last preview this session." : `You have ${mine} preview${mine === 1 ? "" : "s"} left this session.`}`,
+				content: `Drew a private preview of ${file.name}${in_folder} (${image.width}x${image.height}): it's below, after the tool results, as preview ${image.number}. Only you see it; nothing is posted to the room, and the others aren't told. To show the room, call render_svg again without preview. ${mine === 0 ? "That was your last preview this session." : `You have ${mine} preview${mine === 1 ? "" : "s"} left this session.`}`,
 				is_error: false,
 				summary: `drew a private preview of ${file.name}${in_folder} (${image.width}x${image.height}, about ${image.tokens} tokens)`,
+				preview: image,
 			};
 		}
 
@@ -1384,7 +1377,7 @@ const room_prototype = {
 		if (this.cfg.storage_dir) {
 			lines.push(`Renders (render_svg): ${MAX_RENDERS - this.render_count} of ${MAX_RENDERS} left this session.`);
 			if (!for_host && p) {
-				lines.push(`Your private previews (render_svg with preview): ${MAX_PREVIEWS - p.preview_count} of ${MAX_PREVIEWS} left this session.`);
+				lines.push(`Your private previews (render_svg with preview): ${MAX_PREVIEWS - p.previews.length} of ${MAX_PREVIEWS} left this session.`);
 			}
 		}
 		lines.push(`Zooms (zoom_image): ${MAX_ZOOMS - this.zoom_count} of ${MAX_ZOOMS} left this session.`);
@@ -1440,7 +1433,8 @@ const room_prototype = {
 			withheld: withheld,					// A refused reply's text: in the JSONL only, never shown to the models.
 			stop_reason: last.stop_reason,
 			limit_note: last.limit_note || "",
-			steps: steps.map(s => ({blocks: s.blocks, tool_results: s.tool_results, usage: s.usage})),
+			steps: steps.map(s => Object.assign({blocks: s.blocks, tool_results: s.tool_results, usage: s.usage},
+				s.previews?.length > 0 ? {previews: s.previews.map(im => im.number)} : {})),		// By number: the images are in the "preview" entries.
 			cost: costs.includes(null) ? null : costs.reduce((a, b) => a + b, 0),
 			closing: this.closing,
 		});
@@ -1459,13 +1453,6 @@ const room_prototype = {
 		let opened = steps.flatMap(s => s.library || []);
 		if (!refusal && opened.length > 0) {
 			entries.push({kind: "library", author: p.name, items: opened, images: opened.filter(it => it.kind === "image")});
-		}
-
-		// Private previews: logged for the host, and shown to their author alone, at its next turn.
-
-		let previews = refusal ? [] : steps.flatMap(s => s.previews || []);
-		if (previews.length > 0) {
-			entries.push({kind: "preview", author: p.name, images: previews});
 		}
 		let after_turn = entries.length;
 		if (sit_out) {
@@ -1779,6 +1766,19 @@ function withhold_text(plan, action) {
 	entry.withheld = entry.text;
 	entry.text = "";
 	plan.text = "";
+}
+
+// A model's private previews, as the blocks that follow the tool results of the step that drew
+// them: mid-turn when the turn carries on, and in the same place whenever that turn is replayed.
+
+function preview_blocks(images) {
+	let blocks = [];
+	for (let im of images || []) {
+		let where = im.folder === "shared" ? "the shared folder" : "your private folder";
+		blocks.push({type: "text", text: `<notice>Preview ${im.number}: ${im.source} in ${where}, as it is now. Only you see this; nothing was posted to the room:</notice>`});
+		blocks.push({type: "image", source: {type: "base64", media_type: im.media_type, data: im.data}});
+	}
+	return blocks;
 }
 
 function capitalise(s) {

@@ -2843,60 +2843,89 @@ async function assert_colour(im, expected, message) {
 	assert(actual.every((v, i) => Math.abs(v - expected[i]) <= 16), `${message}: ${actual} isn't near ${expected}`);
 }
 
-test("render_svg preview: only its author sees it, at half size, without using a render; five each", async () => {
+test("render_svg preview: its author alone sees it, in the same turn, at half size, without using a render; five each", async () => {
 	let root = temp_dir();
 	let results = [];
 	let backend = fake_backend((name, req, n) => {
 		results.push(...req.messages[req.messages.length - 1].content.filter(b => b.type === "tool_result").map(b => b.content));
 		if (name === "Opus" && n === 0) return file_step(tool("write_file", {filename: "a.svg", content: SVG_BOX}), tool("render_svg", {filename: "a.svg", preview: true}));
-		if (name === "Opus" && n === 1) return speak("Still drawing.");
+		if (name === "Opus" && n === 1) return file_step(tool("edit_file", {filename: "a.svg", old_text: "#0000ff", new_text: "#ff0000"}), tool("render_svg", {filename: "a.svg", preview: true}));
+		if (name === "Opus" && n === 2) return speak("Still drawing.");
+		if (name === "Sonnet" && n === 0) return {content: [tool("write_file", {filename: "s.svg", content: SVG_BOX, folder: "shared"}), tool("render_svg", {filename: "s.svg", folder: "shared", preview: true}), tool("pass", {})], stop_reason: "tool_use", usage: usage()};
 		return speak(`${name} ${n}`);
 	});
-	let cfg = make_cfg({storage_dir: root, max_turns: 4, farewell_round: false, first_speaker: "Opus", transcript_dir: temp_dir()});
+	let cfg = make_cfg({storage_dir: root, max_turns: 5, farewell_round: false, first_speaker: "Opus", transcript_dir: temp_dir()});
 	let room = new_room(cfg, backend, {template: "x {{storage_note}}", random: () => 0});
 	let files = require("../src/transcript").attach_transcript(room, cfg);
 	await room.run();
 
-	let result = results.find(r => r.startsWith("Drew a private preview"));
-	assert.strictEqual(result, "Drew a private preview of a.svg (512x256). Only you will see it, at the start of your next turn; nothing is posted to the room, and the others aren't told. To show the room, call render_svg again without preview. You have 4 previews left this session.");
+	assert(results.includes("Drew a private preview of a.svg (512x256): it's below, after the tool results, as preview 1. Only you see it; nothing is posted to the room, and the others aren't told. To show the room, call render_svg again without preview. You have 4 previews left this session."), results.join("\n"));
 	assert(backend.calls[0].req.system.includes("with preview, only you see it"), "the prompt mentions previews");
 
+	// The very next request of the same turn carries it, right after the tool results.
+
+	let opus_calls = backend.calls.filter(c => c.name === "Opus");
+	let preview_in = async (content, number, colour) => {
+		let i = content.findIndex(b => b.type === "text" && b.text.includes(`<notice>Preview ${number}:`));
+		assert(i > 0 && content.slice(0, i).every(b => b.type === "tool_result"), "after the tool results, before anything else");
+		assert(content[i].text.startsWith(`<notice>Preview ${number}: a.svg in your private folder, as it is now. Only you see this; nothing was posted to the room:</notice>`), content[i].text);
+		let size = await sharp(Buffer.from(content[i + 1].source.data, "base64")).metadata();
+		assert.deepStrictEqual([content[i + 1].type, size.width, size.height], ["image", 512, 256]);
+		await assert_colour(content[i + 1].source, colour, `preview ${number}`);
+	};
+	let second = opus_calls[1].req.messages;
+	assert.strictEqual(second.length, 3, "still Opus's first turn: what it saw, its tool calls, and their results");
+	await preview_in(second[2].content, 1, [128, 128, 255]);
+	let third = opus_calls[2].req.messages;
+	await preview_in(third[4].content, 2, [255, 128, 128]);
+	assert.deepStrictEqual(third.slice(0, 3), second, "and the first preview is still where it was");
+
+	// At Opus's next turn the whole of that turn is replayed exactly as it went.
+
+	let later = opus_calls[3].req.messages;
+	assert.deepStrictEqual(later.slice(0, 5), third, "replayed exactly");
+	assert.strictEqual(JSON.stringify(later).split("<notice>Preview ").length - 1, 2, "each preview once");
+
 	let kinds = room.log.map(e => e.kind);
-	assert.strictEqual(kinds.indexOf("preview"), kinds.indexOf("turn") + 1, "logged right after the turn, for the host");
+	assert.deepStrictEqual(room.log.filter(e => e.kind === "preview").map(e => [e.author, e.images[0].number, e.images[0].source]), [["Opus", 1, "a.svg"], ["Opus", 2, "a.svg"], ["Sonnet", 1, "s.svg"]], "logged for the host as each is drawn");
+	assert(kinds.indexOf("preview") < kinds.indexOf("turn"), "before the turn is over");
 	assert(!kinds.includes("render"));
 	assert.deepStrictEqual([room.render_count, room.image_count], [0, 0], "no render used, and no image number taken");
+	assert.deepStrictEqual(turns(room)[0].steps.map(st => st.previews), [[1], [2], undefined], "the turn records which previews followed which step");
 
-	for (let name of ["Sonnet", "Haiku"]) {
-		let seen = JSON.stringify(backend.calls.filter(c => c.name === name).map(c => c.req.messages));
-		assert(!seen.includes("\"image\"") && !seen.includes("preview") && !seen.includes("a.svg"), `${name} sees nothing of it`);
-	}
+	// Nobody else sees any of it; a preview drawn in a turn's last step waits for the next turn.
 
-	let later = backend.calls.filter(c => c.name === "Opus")[2].req.messages;
-	let own = later.findIndex(m => m.role === "assistant" && JSON.stringify(m.content).includes("Still drawing."));
-	let after = later[own + 1].content;
-	assert(after[0].text.startsWith("<notice>Your preview of a.svg in your private folder, as it was when you asked. Only you see this; nothing was posted to the room:</notice>"), after[0].text);
-	let size = await sharp(Buffer.from(after[1].source.data, "base64")).metadata();
-	assert.deepStrictEqual([after[1].type, size.width, size.height], ["image", 512, 256]);
+	let haiku = JSON.stringify(backend.calls.filter(c => c.name === "Haiku").map(c => c.req.messages));
+	assert(haiku.includes("s.svg") && !haiku.includes("a.svg"), "a shared file's creation is announced, as ever");
+	assert(!haiku.includes("\"image\"") && !haiku.includes("review"), "but Haiku sees nothing of either preview");
+	assert(!JSON.stringify(room.build_view(room.get_participant("Opus")).messages).includes("Preview 1: s.svg"), "nor Opus of Sonnet's");
+	let sonnet_next = room.build_view(room.get_participant("Sonnet")).messages;
+	let own = sonnet_next.findIndex(m => m.role === "assistant");
+	assert(sonnet_next[own + 1].content[3].text.startsWith("<notice>Preview 1: s.svg in the shared folder, as it is now."), "after the three tool results");
+	assert.strictEqual(sonnet_next[own + 1].content[4].type, "image");
 
 	let opus = room.get_participant("Opus");
-	assert(room.status_for(opus).content.includes(`Your private previews (render_svg with preview): ${MAX_PREVIEWS - 1} of ${MAX_PREVIEWS} left this session.`));
+	assert(room.status_for(opus).content.includes(`Your private previews (render_svg with preview): ${MAX_PREVIEWS - 2} of ${MAX_PREVIEWS} left this session.`));
 	assert(room.status_for(room.get_participant("Haiku")).content.includes(`Your private previews (render_svg with preview): ${MAX_PREVIEWS} of ${MAX_PREVIEWS} left`), "counted per model");
 	assert(room.status_for(opus).content.includes(`Renders (render_svg): ${MAX_RENDERS} of ${MAX_RENDERS} left`));
 	assert(!room.status_for(null, true).content.includes("Your private previews"));
 
-	opus.preview_count = MAX_PREVIEWS;
+	while (opus.previews.length < MAX_PREVIEWS) {
+		assert(!(await room.run_render(opus, {filename: "a.svg", preview: true}, {renders: [], previews: []})).is_error);
+	}
 	let over = await room.run_render(opus, {filename: "a.svg", preview: true}, {renders: [], previews: []});
 	assert.strictEqual(over.content, `Error: You've already had ${MAX_PREVIEWS} previews this session, which is the limit. Rendering without preview still works, and shows the room.`);
 	let shown = await room.run_render(opus, {filename: "a.svg"}, {renders: [], previews: []});
 	assert(shown.content.startsWith("Rendered a.svg as Image 1 (1024x512)."), shown.content);
 	room.render_count = MAX_RENDERS;
-	opus.preview_count = 0;
-	let spare = await room.run_render(opus, {filename: "a.svg", preview: true}, {renders: [], previews: []});
+	let spare = await room.run_render(room.get_participant("Haiku"), {filename: "s.svg", folder: "shared", preview: true}, {renders: [], previews: []});
 	assert(!spare.is_error, "a preview doesn't need one of the room's renders");
 
-	let entry = fs.readFileSync(files.jsonl_path, "utf8").trim().split("\n").map(JSON.parse).find(e => e.kind === "preview");
+	let lines = fs.readFileSync(files.jsonl_path, "utf8").trim().split("\n");
+	let entry = lines.map(JSON.parse).find(e => e.kind === "preview");
 	assert(entry.images[0].file.endsWith("-images/preview-Opus-1.png") && !entry.images[0].data, "saved as a file of its own");
 	assert(fs.existsSync(path.join(path.dirname(files.jsonl_path), entry.images[0].file)));
+	assert(lines.every(l => l.length < 20000), "no image data in the JSONL");
 	let md = fs.readFileSync(files.md_path, "utf8");
 	assert(md.includes(`![Private preview 1 for Opus: a.svg, seen only by Opus](${entry.images[0].file})`), md);
 	assert(md.includes("Opus drew a private preview of a.svg (512x256, about 190 tokens)."));
