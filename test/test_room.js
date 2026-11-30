@@ -1671,32 +1671,81 @@ test("a call missing its filename says so, instead of calling the filename inval
 	assert(run_file_tool(st, tool("append_file", {filename: "notes.md.", content: "x"}), "Opus").content.includes("isn't allowed"), "a present but bad name still gets the name message");
 });
 
-test("strict tools: required fields only, schemas within the API's strict-mode rules", () => {
+test("strict tools: a chosen few, within the API's rules and well inside the grammar size it will compile", () => {
 	let {make_file_tools} = require("../src/storage");
 	let {UTILITY_TOOLS} = require("../src/utility_tools");
 	let {TOOLS} = require("../src/room");
+
+	// Claude's API compiles all of a request's strict tools into one grammar, and refuses them
+	// all when it's too large, by a measure it doesn't publish. What's known, from real sessions:
+	//   17 strict tools, 18 optional fields, weight 149: accepted (30 November 2026).
+	//   20 strict tools, 21 optional fields, weight 173: "The compiled grammar is too large".
+	// Both are inside the published limits (20 strict tools, 24 optional fields). "Weight" is
+	// this test's own rough measure: each tool's fields times two to the power of its optional
+	// ones, since the API's notes say each optional field about doubles part of the grammar.
+	// Stay at or under the accepted mark on every count; a tool added past it goes unstrict.
+
+	const ACCEPTED = {tools: 17, optional: 18, weight: 149};
+
 	for (let has_shared of [false, true]) {
 		let all = TOOLS.concat([require("../src/room").CALL_HOST_TOOL], UTILITY_TOOLS, [require("../src/zoom").make_zoom_tool(10)], make_file_tools(has_shared),
 			[require("../src/render").make_render_tool(has_shared, 10, 5)], require("../src/library").LIBRARY_TOOLS);
 		let strict = all.filter(t => t.strict);
-		assert.deepStrictEqual(strict.map(t => t.name), ["note_to_host", "shuffle", "calculate", "create_envelope", "open_envelope", "peek_envelope", "start_round", "round_action", "deal", "zoom_image", "read_file", "search_files", "write_file", "append_file", "edit_file", "delete_file", "rename_file", "render_svg", "open_library_item", "reveal_library_item"]);
-		for (let t of all) {
-			assert.strictEqual(Boolean(t.strict), (t.input_schema.required || []).length > 0, `${t.name}: strict exactly when something is required`);
-		}
+		assert.deepStrictEqual(strict.map(t => t.name), ["note_to_host", "shuffle", "calculate", "create_envelope", "open_envelope", "peek_envelope", "read_file", "search_files", "write_file", "append_file", "edit_file", "delete_file", "rename_file"]);
+		let unstrict = all.filter(t => !t.strict && (t.input_schema.required || []).length > 0).map(t => t.name);
+		assert.deepStrictEqual(unstrict, ["start_round", "round_action", "deal", "zoom_image", "render_svg", "open_library_item", "reveal_library_item"], "the only tools with required fields that go without");
 		let optional = 0;
+		let weight = 0;
 		for (let t of strict) {
 			let schema = t.input_schema;
+			assert(schema.required.length > 0, `${t.name}: strict only where something is required`);
 			assert.strictEqual(schema.additionalProperties, false, `${t.name} sets additionalProperties: false`);
 			assert(schema.required.every(k => Object.hasOwn(schema.properties, k)), `${t.name}: required fields exist`);
 			let text = JSON.stringify(schema);
 			for (let banned of ["minimum", "maximum", "multipleOf", "minLength", "maxLength", "minItems", "maxItems", "\"pattern\""]) {
 				assert(!text.includes(banned), `${t.name} uses ${banned}, which strict mode rejects`);
 			}
-			optional += Object.keys(schema.properties).filter(k => !schema.required.includes(k)).length;
+			let fields = Object.keys(schema.properties);
+			let free = fields.filter(k => !schema.required.includes(k)).length;
+			optional += free;
+			weight += fields.length * 2 ** free;
 		}
-		assert(strict.length <= 20, "at most 20 strict tools per request");
-		assert(optional <= 24, `at most 24 optional parameters across strict tools (have ${optional})`);
+		assert(strict.length <= ACCEPTED.tools, `${strict.length} strict tools; the API is known to take ${ACCEPTED.tools}`);
+		assert(optional <= ACCEPTED.optional, `${optional} optional fields across strict tools; the API is known to take ${ACCEPTED.optional}`);
+		assert(weight <= ACCEPTED.weight, `a grammar weight of ${weight}; the API is known to take ${ACCEPTED.weight}`);
+		if (has_shared) {
+			assert.deepStrictEqual([strict.length, optional, weight], [13, 16, 137], "where it stands now");
+		}
 	}
+});
+
+test("tools without strict mode: a call missing its fields, or with the wrong kind, gets an error it can act on", async () => {
+	let dir = await make_library(["parable.txt: A parable."], {"parable.txt": PARABLE});
+	let calls = [
+		["start_round", {}, "Error: label must be text, 1 to 100 characters."],
+		["start_round", {label: "x", participants: "everyone"}, "Error: participants must be a list of names, e.g. [\"Opus\", \"Sonnet\"]."],
+		["round_action", {}, "Error: action must be \"reveal\", \"abort\" or \"withdraw\"."],
+		["round_action", {action: "reveal"}, "Error: round must be a whole number: the round's number, as announced when it started."],
+		["deal", {}, "Error: label must be text, 1 to 94 characters."],
+		["deal", {label: "x", items: ["a"]}, "Error: to must be a list of names, e.g. [\"Opus\", \"Sonnet\"]."],
+		["zoom_image", {}, "Error: Say which image, by its number: 3 for Image 3."],
+		["zoom_image", {image: "1", left: 0, top: 0, right: 1, bottom: 1}, "Error: Say which image, by its number: 3 for Image 3."],
+		["render_svg", {}, "Error: Say which file to draw, for example \"map.svg\"."],
+		["render_svg", {filename: 7}, "Error: Say which file to draw, for example \"map.svg\"."],
+		["open_library_item", {}, "Error: Say which item to open, by its filename in the catalogue."],
+		["reveal_library_item", {item: "1"}, "Error: Say which unlabelled item, by its number: 1 for unlabelled item 1."],
+	];
+	let results = [];
+	let backend = fake_backend((name, req, n) => {
+		results.push(...req.messages[req.messages.length - 1].content.filter(b => b.type === "tool_result"));
+		if (name === "Opus" && n < 2) return file_step(...calls.slice(n * 6, n * 6 + 6).map(([tool_name, input]) => tool(tool_name, input)));
+		return speak(`${name} ${n}`);
+	});
+	let room = new_room(make_cfg({storage_dir: temp_dir(), library_dir: dir, max_turns: 1, farewell_round: false, first_speaker: "Opus"}), backend, {template: "x", random: () => 0});
+	await room.run();
+	assert.deepStrictEqual(results.map(r => [r.content, r.is_error]), calls.map(c => [c[2], true]));
+	assert.deepStrictEqual(turns(room).map(t => [t.author, t.text]), [["Opus", "Opus 2"]], "and the turn carries on to the message");
+	assert.deepStrictEqual([room.envelopes.rounds.length, room.envelopes.list.length, room.image_count], [0, 0, 0], "with nothing half done");
 });
 
 // A fake API for the real backend: answers with a canned stream, or rejects strict schemas.

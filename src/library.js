@@ -38,9 +38,7 @@ const LIBRARY_TOOLS = [
 				unlabelled: {type: "boolean", description: "Optional. If true, the others get the item without its name or description, until someone reveals it. Default false."},
 			},
 			required: ["filename"],
-			additionalProperties: false,
 		},
-		strict: true,
 	},
 	{
 		name: "reveal_library_item",
@@ -49,11 +47,12 @@ const LIBRARY_TOOLS = [
 			type: "object",
 			properties: {item: {type: "integer", description: "The unlabelled item's number, as announced when it was opened: 1 for unlabelled item 1."}},
 			required: ["item"],
-			additionalProperties: false,
 		},
-		strict: true,
 	},
 ];
+
+// None of these is strict: see NOT_STRICT in utility_tools.js. The room checks their input.
+
 const LIBRARY_TOOL_NAMES = LIBRARY_TOOLS.map(t => t.name);
 
 // Reads the index and checks every file it lists. Returns {dir, items, problems}: items are

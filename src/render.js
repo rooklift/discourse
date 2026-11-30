@@ -33,9 +33,8 @@ function make_render_tool(has_shared, max_renders, max_previews) {
 	return {
 		name: "render_svg",
 		description: `Draw an SVG file from your folder${has_shared ? " or the shared folder" : ""} as an image and show it to the room: a diagram, map, sketch, chart, or anything else you can draw in SVG. Write the file first with write_file; to change the drawing, edit the file and render it again. The image is posted after your message, as a numbered image like the host's, and everyone sees it then, you included; you won't see it during this turn. Each render is a snapshot: later edits to the file don't change it. It's drawn with its longer side ${RENDER_LONG_EDGE} pixels, on white unless the SVG sets a background. Only what's in the file is drawn: links to other files or to the web aren't followed, though data: URIs work. Images are resent to everyone on every turn, so the room allows ${max_renders} renders a session; room_status says how many are left. To check a drawing before anyone else sees it, set preview: you alone get it, at half size (${PREVIEW_LONG_EDGE} pixels), straight away, right after this tool's result, so you can look at it, fix the file and preview again in the same turn, before you say anything. It doesn't use up one of the room's renders, and the other models aren't told. You have ${max_previews} previews a session.`,
-		input_schema: {type: "object", properties, required: ["filename"], additionalProperties: false},
-		strict: true,
-	};
+		input_schema: {type: "object", properties, required: ["filename"]},
+	};								// Not strict: see NOT_STRICT in utility_tools.js. run_render checks every field.
 }
 
 // Returns {media_type, data (base64), width, height, tokens}. Throws with a message meant for the
