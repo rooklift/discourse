@@ -11,7 +11,8 @@ const MAX_PIXELS = 1200000;				// About 1.2 megapixels: roughly 1,500 tokens per
 const MAX_LONG_EDGE = 1568;
 const MAX_INPUT_BYTES = 50 * 1024 * 1024;
 
-// Returns {media_type, data (base64), width, height, tokens, source}.
+// Returns {media_type, data (base64), width, height, tokens, source, path}. The path is where the
+// original is, for zoom_image; the room keeps it to itself.
 
 async function prepare_image(filepath) {
 
@@ -68,6 +69,7 @@ async function prepare_image(filepath) {
 		height,
 		tokens: Math.ceil(width / 28) * Math.ceil(height / 28),
 		source: path.basename(full),
+		path: full,
 	};
 }
 

@@ -18,7 +18,8 @@ const {PROVIDERS} = require("./config");
 const {build_system_prompt, clock_time} = require("./prompt");
 const {new_storage, make_file_tools, FILE_TOOL_NAMES, run_file_tool, LIMITS} = require("./storage");
 const {UTILITY_TOOLS, UTILITY_TOOL_NAMES, run_utility_tool, new_envelopes, describe_opened} = require("./utility_tools");
-const {make_render_tool, render_svg} = require("./render");
+const {make_render_tool, render_svg, PREVIEW_LONG_EDGE} = require("./render");
+const {make_zoom_tool, check_region, describe_region, zoom} = require("./zoom");
 const {load_library, find_item, catalogue, prepare_item, LIBRARY_TOOLS, LIBRARY_TOOL_NAMES} = require("./library");
 
 const TOOLS = [
@@ -92,6 +93,8 @@ const MAX_CONSECUTIVE_ERRORS = 3;
 const MAX_TOOL_STEPS = 10;					// API calls per turn, when a model uses its file tools.
 const MAX_IMAGES = 20;						// Images the host can share per session; every request resends them all.
 const MAX_RENDERS = 10;						// Drawings the models can render per session, between them; likewise resent.
+const MAX_PREVIEWS = 5;						// Private previews of a drawing, per model per session; resent to that model only.
+const MAX_ZOOMS = 10;						// Closer looks at an image per session, between the models; resent like any image.
 const MAX_LIBRARY_OPENS = 10;				// Library items the models can open per session, between them; likewise resent.
 const LEAK_CHECK_ATTEMPTS = 2;				// Tries at checking a turn's text, before the turn is rejected.
 
@@ -105,7 +108,8 @@ function new_room(cfg, backend, opts = {}) {
 	// One folder every model can use, beside their private ones.
 
 	let shared = cfg.storage_dir ? new_storage(cfg.storage_dir, "shared") : null;
-	let file_tools = shared ? make_file_tools(true).concat([make_render_tool(true, MAX_RENDERS)]) : [];
+	let file_tools = shared ? make_file_tools(true).concat([make_render_tool(true, MAX_RENDERS, MAX_PREVIEWS)]) : [];
+	let zoom_tool = make_zoom_tool(MAX_ZOOMS);
 
 	// The host's library, if there's one with anything in it.
 
@@ -125,6 +129,8 @@ function new_room(cfg, backend, opts = {}) {
 		library: library_tools.length > 0 ? library : null,
 		library_problems: library ? library.problems : [],
 		library_opened: new Map(),				// Lowercase item name -> who opened it, this session.
+		library_unlabelled: [],					// Items opened without their name: {number, name, description, kind, image, opener, posted, revealed}.
+		image_origins: new Map(),				// Image number -> {origin, posted}: where it came from, for zoom_image.
 		random: opts.random || Math.random,		// Injectable for tests.
 
 		participants: cfg.participants.map(p => {
@@ -134,13 +140,14 @@ function new_room(cfg, backend, opts = {}) {
 				name: p.name,
 				cfg: p,
 				storage: storage,					// Private folder, or null if storage is off.
-				tools: TOOLS.concat(cfg.host_present && (cfg.host_summoning || "tool") !== "mention" ? [CALL_HOST_TOOL] : [], UTILITY_TOOLS, storage ? file_tools : [], library_tools),
+				tools: TOOLS.concat(cfg.host_present && (cfg.host_summoning || "tool") !== "mention" ? [CALL_HOST_TOOL] : [], UTILITY_TOOLS, [zoom_tool], storage ? file_tools : [], library_tools),
 				system: build_system_prompt(cfg, p, opts.template ?? null, storage_info, library_info),
 				present: true,
 				sitting_out: false,					// True after sit_out, until someone @mentions this model.
 				last_spoke: -1,						// Value of message_count when this model last spoke.
 				last_floor: -1,						// Value of floor_count when this model last had the floor (spoke, passed or failed).
 				turns: 0,
+				preview_count: 0,					// Private previews drawn so far, for MAX_PREVIEWS.
 				cost: 0,
 				cost_known: true,
 				usage: {input: 0, cache_read: 0, cache_write: 0, output: 0},
@@ -164,6 +171,7 @@ function new_room(cfg, backend, opts = {}) {
 		image_count: 0,							// Images so far, the host's and rendered ones, for numbering.
 		host_image_count: 0,					// The host's images so far, for MAX_IMAGES.
 		render_count: 0,						// Drawings rendered so far, for MAX_RENDERS.
+		zoom_count: 0,							// Closer looks so far, for MAX_ZOOMS.
 		paused: false,
 		quiet: false,
 		awaiting_host: null,					// Name of the model that handed the floor to the host, if any.
@@ -216,8 +224,30 @@ const room_prototype = {
 		entry.seq = this.log.length;
 		entry.time = new Date().toISOString();
 		this.log.push(entry);
+		this.mark_posted(entry);
 		this.emit("event", entry);
 		return entry;
+	},
+
+	// An image can be zoomed into, and an unlabelled library item revealed, only once the room has
+	// actually been shown it: one from a turn that ended in a refusal never is.
+
+	mark_posted: function(entry) {
+		if (!["host", "render", "library", "zoom"].includes(entry.kind)) {
+			return;
+		}
+		for (let im of entry.images || []) {
+			let known = this.image_origins.get(im.number);
+			if (known) {
+				known.posted = true;
+			}
+		}
+		for (let it of entry.items || []) {
+			let u = it.unlabelled ? this.library_unlabelled.find(u => u.number === it.unlabelled) : null;
+			if (u) {
+				u.posted = true;
+			}
+		}
 	},
 
 	notice: function(text) {
@@ -533,17 +563,51 @@ const room_prototype = {
 			}
 			return blocks;
 		}
+		if (entry.kind === "zoom") {
+
+			// Closer looks from zoom_image, posted after the turn that asked for them.
+
+			let mine = entry.author === me.name;
+			let blocks = [];
+			for (let im of entry.images) {
+				blocks.push({type: "text", text: `<notice>Image ${im.number}, a closer look at Image ${im.of}, asked for by ${mine ? "you" : entry.author}: the area ${describe_region(im.asked)}, ${im.detail}:</notice>`});
+				blocks.push({type: "image", source: {type: "base64", media_type: im.media_type, data: im.data}});
+			}
+			return blocks;
+		}
+		if (entry.kind === "preview") {
+
+			// Private previews from render_svg: only the model that drew them ever sees them.
+
+			if (entry.author !== me.name) {
+				return "";
+			}
+			let blocks = [];
+			for (let im of entry.images) {
+				let where = im.folder === "shared" ? "the shared folder" : "your private folder";
+				blocks.push({type: "text", text: `<notice>Your preview of ${im.source} in ${where}, as it was when you asked. Only you see this; nothing was posted to the room:</notice>`});
+				blocks.push({type: "image", source: {type: "base64", media_type: im.media_type, data: im.data}});
+			}
+			return blocks;
+		}
 		if (entry.kind === "library") {
 
 			// Items opened from the library, posted after the turn that opened them. The opener
-			// already has a text in its tool result, so it sees only the images here.
+			// already has a text in its tool result, so it sees only the images here. An item
+			// opened unlabelled reaches the others without its name or description, and stays
+			// that way in their view: revealing it is a later notice, not a change to this one.
 
 			let mine = entry.author === me.name;
 			let blocks = [];
 			for (let it of entry.items) {
+				let hidden = it.unlabelled && !mine;
 				if (it.kind === "image") {
-					blocks.push({type: "text", text: `<notice>Image ${it.number}, from the library, opened by ${mine ? "you" : entry.author}: ${it.name}, ${it.description}</notice>`});
+					let label = hidden ? `opened by ${entry.author} without its name or description, as unlabelled item ${it.unlabelled}:`
+						: `opened by ${mine ? "you" : entry.author}${it.unlabelled ? ` as unlabelled item ${it.unlabelled} (the others weren't given its name or description)` : ""}: ${it.name}, ${it.description}`;
+					blocks.push({type: "text", text: `<notice>Image ${it.number}, from the library, ${label}</notice>`});
 					blocks.push({type: "image", source: {type: "base64", media_type: it.media_type, data: it.data}});
+				} else if (hidden) {
+					blocks.push({type: "text", text: `<notice>${entry.author} opened an item from the library without its name or description, as unlabelled item ${it.unlabelled}:</notice>\n<file name="unlabelled item ${it.unlabelled}">\n${it.text}\n</file>`});
 				} else if (!mine) {
 					blocks.push({type: "text", text: `<notice>${entry.author} opened ${it.name} from the library: ${it.description}</notice>\n<file name="${it.name}">\n${it.text}\n</file>`});
 				}
@@ -882,6 +946,8 @@ const room_prototype = {
 			tool_results: [],
 			tool_ops: [],
 			renders: [],						// Drawings from render_svg, posted after the turn.
+			previews: [],						// Private previews from render_svg, shown to their author after the turn.
+			zooms: [],							// Closer looks from zoom_image, posted after the turn.
 			library: [],						// Items opened from the library, likewise.
 			pass: false,
 			sit_out: false,
@@ -953,20 +1019,22 @@ const room_prototype = {
 				used_tools = true;
 				let r;
 				try {
-					r = t.name === "list_library" ? this.list_library() : await this.open_library_item(p, t.input, step);
+					r = t.name === "list_library" ? this.list_library(p)
+						: t.name === "reveal_library_item" ? this.reveal_library_item(p, t.input)
+						: await this.open_library_item(p, t.input, step);
 				} catch (error) {						// They shouldn't throw, but a tool call must never end the session.
 					r = {content: "Error: the tool failed unexpectedly.", is_error: true, summary: `tool ${t.name} failed unexpectedly`};
 				}
 				step.tool_ops.push({tool: t.name, summary: r.summary, is_error: r.is_error});
 				step.tool_results.push({tool_use_id: t.id, content: r.content, is_error: r.is_error});
-				this.append({kind: "tool_op", author: p.name, tool: t.name, summary: r.summary, is_error: r.is_error, announce: ""});
-			} else if (t.name === "render_svg" && p.storage) {
+				this.append({kind: "tool_op", author: p.name, tool: t.name, summary: r.summary, is_error: r.is_error, announce: r.announce || ""});
+			} else if ((t.name === "render_svg" && p.storage) || t.name === "zoom_image") {
 				used_tools = true;
 				let r;
 				try {
-					r = await this.run_render(p, t.input, step);
+					r = t.name === "zoom_image" ? await this.run_zoom(p, t.input, step) : await this.run_render(p, t.input, step);
 				} catch (error) {						// It shouldn't throw, but a tool call must never end the session.
-					r = {content: "Error: the tool failed unexpectedly.", is_error: true, summary: "tool render_svg failed unexpectedly"};
+					r = {content: "Error: the tool failed unexpectedly.", is_error: true, summary: `tool ${t.name} failed unexpectedly`};
 				}
 				step.tool_ops.push({tool: t.name, summary: r.summary, is_error: r.is_error});
 				step.tool_results.push({tool_use_id: t.id, content: r.content, is_error: r.is_error});
@@ -1018,7 +1086,11 @@ const room_prototype = {
 		if (!storage) {
 			return fail("There's no shared folder in this room.");
 		}
-		if (this.render_count >= MAX_RENDERS) {
+		let preview = input.preview === true;
+		if (preview && p.preview_count >= MAX_PREVIEWS) {
+			return fail(`You've already had ${MAX_PREVIEWS} previews this session, which is the limit. Rendering without preview still works, and shows the room.`);
+		}
+		if (!preview && this.render_count >= MAX_RENDERS) {
 			return fail(`The room has already rendered ${MAX_RENDERS} drawings this session, which is its limit.`);
 		}
 
@@ -1030,19 +1102,84 @@ const room_prototype = {
 		}
 		let image;
 		try {
-			image = await render_svg(file.text);
+			image = await render_svg(file.text, preview ? PREVIEW_LONG_EDGE : undefined);
 		} catch (error) {
 			return fail(`${file.name} couldn't be drawn: ${String(error?.message || error)}`);
 		}
 
+		// A preview is for its author alone: no image number, since those are the room's, and
+		// nothing to zoom into later.
+
+		if (preview) {
+			let n = ++p.preview_count;
+			step.previews.push(Object.assign(image, {number: n, source: file.name, folder}));
+			let mine = MAX_PREVIEWS - n;
+			return {
+				content: `Drew a private preview of ${file.name}${in_folder} (${image.width}x${image.height}). Only you will see it, at the start of your next turn; nothing is posted to the room, and the others aren't told. To show the room, call render_svg again without preview. ${mine === 0 ? "That was your last preview this session." : `You have ${mine} preview${mine === 1 ? "" : "s"} left this session.`}`,
+				is_error: false,
+				summary: `drew a private preview of ${file.name}${in_folder} (${image.width}x${image.height}, about ${image.tokens} tokens)`,
+			};
+		}
+
 		let number = ++this.image_count;
 		this.render_count++;
+		this.image_origins.set(number, {origin: {kind: "svg", text: file.text}, posted: false});
 		step.renders.push(Object.assign(image, {number, source: file.name, folder}));
 		let left = MAX_RENDERS - this.render_count;
 		return {
 			content: `Rendered ${file.name}${in_folder} as Image ${number} (${image.width}x${image.height}). It will be posted to the room after your message, and you'll see it then, along with everyone else. ${left === 0 ? "That was the room's last render this session." : `The room has ${left} render${left === 1 ? "" : "s"} left this session.`}`,
 			is_error: false,
 			summary: `rendered ${file.name}${in_folder} as Image ${number} (${image.width}x${image.height}, about ${image.tokens} tokens)`,
+		};
+	},
+
+	// zoom_image: cuts an area from where an image came from and adds it to the step's zooms, which
+	// record_turn posts after the turn. Returns {content, is_error, summary}.
+
+	run_zoom: async function(p, input, step) {
+		input = (input && typeof input === "object") ? input : {};
+		let n = input.image;
+		let fail = (message) => ({content: `Error: ${message}`, is_error: true, summary: `tried zoom_image${Number.isInteger(n) ? ` on Image ${n}` : ""}, error: ${message}`});
+
+		if (!Number.isInteger(n)) {
+			return fail("Say which image, by its number: 3 for Image 3.");
+		}
+		let known = this.image_origins.get(n);
+		if (!known || !known.posted) {
+			let own = (this.turn_in_progress?.p === p ? this.turn_in_progress.steps : []).some(s => s.renders.concat(s.zooms, s.library).some(im => im.number === n));
+			return fail(`There's no Image ${n} in the room${own ? " yet: it's posted after your message, so you can zoom into it from your next turn on" : ""}.`);
+		}
+		let asked;
+		try {
+			asked = check_region(input);
+		} catch (error) {
+			return fail(capitalise(String(error?.message || error)));
+		}
+		if (this.zoom_count >= MAX_ZOOMS) {
+			return fail(`The room has already zoomed into ${MAX_ZOOMS} images this session, which is its limit.`);
+		}
+
+		let cut;
+		try {
+			cut = await zoom(known.origin, asked);
+		} catch (error) {
+			let message = String(error?.message || error);
+			if (known.origin.kind === "file") {
+				this.warn(`zoom_image: Image ${n} couldn't be zoomed into: ${message}`);
+			}
+			return fail(`Image ${n} couldn't be zoomed into: ${message}`);
+		}
+
+		let number = ++this.image_count;
+		this.zoom_count++;
+		this.image_origins.set(number, {origin: Object.assign({}, known.origin, {region: cut.region}), posted: false});
+		let image = Object.assign(cut.image, {number, of: n, asked, detail: cut.detail, source: `a closer look at Image ${n}`});
+		step.zooms.push(image);
+		let left = MAX_ZOOMS - this.zoom_count;
+		return {
+			content: `Zoomed into Image ${n}, as Image ${number} (${image.width}x${image.height}): the area ${describe_region(asked)}, ${cut.detail}. It will be posted to the room after your message, and you'll see it then, along with everyone else. ${left === 0 ? "That was the room's last zoom this session." : `The room has ${left} zoom${left === 1 ? "" : "s"} left this session.`}`,
+			is_error: false,
+			summary: `zoomed into Image ${n} as Image ${number} (${describe_region(asked)}; ${image.width}x${image.height}, about ${image.tokens} tokens)`,
 		};
 	},
 
@@ -1053,11 +1190,25 @@ const room_prototype = {
 		return MAX_LIBRARY_OPENS - this.library_opened.size;
 	},
 
-	list_library: function() {
+	// An item open unlabelled isn't marked as opened in the catalogue until it's revealed, or the
+	// catalogue would say which one it is; except to its opener, who knows.
+
+	list_library: function(p = null) {
 		let left = this.library_opens_left();
 		let n = this.library.items.length;
+		let opened = new Map(this.library_opened);
+		let hidden = 0;
+		for (let u of this.library_unlabelled.filter(u => !u.revealed)) {
+			if (p && u.opener === p.name) {
+				opened.set(u.name.toLowerCase(), `you, as unlabelled item ${u.number},`);
+			} else {
+				opened.delete(u.name.toLowerCase());
+				hidden++;
+			}
+		}
+		let hidden_note = hidden > 0 ? `\n\n${hidden === 1 ? "One item above is" : `${hidden} items above are`} open in the room unlabelled, and ${hidden === 1 ? "isn't" : "aren't"} marked as opened until someone reveals ${hidden === 1 ? "it" : "them"}.` : "";
 		return {
-			content: `The library has ${n} item${n === 1 ? "" : "s"}, collected by ${this.cfg.host_name}:\n\n${catalogue(this.library, this.library_opened)}\n\n${left > 0 ? `${left} more can be opened this session, with open_library_item.` : "The room has opened as many items as it can this session."}`,
+			content: `The library has ${n} item${n === 1 ? "" : "s"}, collected by ${this.cfg.host_name}:\n\n${catalogue(this.library, opened)}${hidden_note}\n\n${left > 0 ? `${left} more can be opened this session, with open_library_item.` : "The room has opened as many items as it can this session."}`,
 			is_error: false,
 			summary: "looked at the library catalogue",
 		};
@@ -1077,7 +1228,9 @@ const room_prototype = {
 		}
 		let who = this.library_opened.get(item.name.toLowerCase());
 		if (who) {
-			return fail(`${item.name} has already been opened this session, by ${who === p.name ? "you" : who}, so it's already in everyone's view, above.`);
+			let u = this.library_unlabelled.find(u => u.name === item.name && !u.revealed);
+			let by = !u ? `by ${who === p.name ? "you" : who}` : (who === p.name ? `by you, as unlabelled item ${u.number}` : "unlabelled");
+			return fail(`${item.name} has already been opened this session, ${by}, so it's already in everyone's view, above.`);
 		}
 		if (this.library_opens_left() <= 0) {
 			return fail(`The room has already opened ${MAX_LIBRARY_OPENS} items from the library this session, which is its limit.`);
@@ -1094,21 +1247,64 @@ const room_prototype = {
 		this.library_opened.set(item.name.toLowerCase(), p.name);
 		if (ready.kind === "image") {
 			ready.number = ++this.image_count;
+			this.image_origins.set(ready.number, {origin: {kind: "file", path: item.full}, posted: false});
+		}
+
+		// Unlabelled: the others get the item without its name or description, under a number,
+		// until someone calls reveal_library_item.
+
+		let unlabelled = "";
+		let how = "";
+		if (input.unlabelled === true) {
+			let u = {number: this.library_unlabelled.reduce((most, u) => Math.max(most, u.number), 0) + 1, name: item.name, description: item.description,
+				kind: ready.kind, image: ready.number ?? null, opener: p.name, posted: false, revealed: false};
+			this.library_unlabelled.push(u);
+			ready.unlabelled = u.number;
+			unlabelled = ` The others get it without its name or description, as unlabelled item ${u.number}, so keep those out of your message too; anyone can show them later with reveal_library_item.`;
+			how = `, unlabelled (item ${u.number})`;
 		}
 		step.library.push(ready);
 		let left = this.library_opens_left();
 		let left_note = left === 0 ? "That was the room's last opening this session." : `The room can open ${left} more item${left === 1 ? "" : "s"} this session.`;
 		if (ready.kind === "image") {
 			return {
-				content: `You opened ${item.name} from the library. It will be shown to everyone, you included, after your message, as Image ${ready.number}. ${left_note}`,
+				content: `You opened ${item.name} from the library. It will be shown to everyone, you included, after your message, as Image ${ready.number}.${unlabelled} ${left_note}`,
 				is_error: false,
-				summary: `opened ${item.name} from the library, as Image ${ready.number} (${ready.width}x${ready.height}, about ${ready.tokens} tokens)`,
+				summary: `opened ${item.name} from the library${how}, as Image ${ready.number} (${ready.width}x${ready.height}, about ${ready.tokens} tokens)`,
 			};
 		}
 		return {
-			content: `You opened ${item.name} from the library. The others will see it after your message. ${left_note} Here it is:\n\n<file name="${item.name}">\n${ready.text}\n</file>`,
+			content: `You opened ${item.name} from the library. The others will see it after your message.${unlabelled} ${left_note} Here it is:\n\n<file name="${item.name}">\n${ready.text}\n</file>`,
 			is_error: false,
-			summary: `opened ${item.name} from the library (about ${ready.tokens} tokens)`,
+			summary: `opened ${item.name} from the library${how} (about ${ready.tokens} tokens)`,
+		};
+	},
+
+	// reveal_library_item: tells everyone what an unlabelled item is. Anyone can, as with
+	// envelopes, so a game doesn't stall if the opener is sitting out. Returns
+	// {content, is_error, summary, announce}.
+
+	reveal_library_item: function(p, input) {
+		let n = input && typeof input === "object" ? input.item : undefined;
+		let fail = (message) => ({content: `Error: ${message}`, is_error: true, summary: `tried to reveal ${Number.isInteger(n) ? `unlabelled item ${n}` : "an unlabelled item"}, error: ${message}`});
+		if (!Number.isInteger(n)) {
+			return fail("Say which unlabelled item, by its number: 1 for unlabelled item 1.");
+		}
+		let u = this.library_unlabelled.find(u => u.number === n);
+		if (!u || !u.posted) {
+			return fail(`There's no unlabelled item ${n} in the room${u ? " yet: it's shown after your message" : ""}.`);
+		}
+		let what = `${u.name}, ${u.description}`;
+		if (u.revealed) {
+			return fail(`Unlabelled item ${n} has already been revealed: it's ${what}`);
+		}
+		u.revealed = true;
+		let which = `unlabelled item ${n}${u.image ? ` (Image ${u.image})` : ""}`;
+		return {
+			content: `Revealed to everyone: ${which}, opened by ${u.opener === p.name ? "you" : u.opener}, is ${what}`,
+			is_error: false,
+			summary: `revealed ${which} as ${u.name}`,
+			announce: `${p.name} revealed ${which}, which ${u.opener} opened from the library: it's ${what}`,
 		};
 	},
 
@@ -1187,7 +1383,11 @@ const room_prototype = {
 		}
 		if (this.cfg.storage_dir) {
 			lines.push(`Renders (render_svg): ${MAX_RENDERS - this.render_count} of ${MAX_RENDERS} left this session.`);
+			if (!for_host && p) {
+				lines.push(`Your private previews (render_svg with preview): ${MAX_PREVIEWS - p.preview_count} of ${MAX_PREVIEWS} left this session.`);
+			}
 		}
+		lines.push(`Zooms (zoom_image): ${MAX_ZOOMS - this.zoom_count} of ${MAX_ZOOMS} left this session.`);
 		if (this.library) {
 			lines.push(`Library: ${this.library_opens_left()} of ${MAX_LIBRARY_OPENS} openings left this session.`);
 		}
@@ -1252,9 +1452,20 @@ const room_prototype = {
 		if (renders.length > 0) {
 			entries.push({kind: "render", author: p.name, images: renders});
 		}
+		let zooms = refusal ? [] : steps.flatMap(s => s.zooms || []);
+		if (zooms.length > 0) {
+			entries.push({kind: "zoom", author: p.name, images: zooms});
+		}
 		let opened = steps.flatMap(s => s.library || []);
 		if (!refusal && opened.length > 0) {
 			entries.push({kind: "library", author: p.name, items: opened, images: opened.filter(it => it.kind === "image")});
+		}
+
+		// Private previews: logged for the host, and shown to their author alone, at its next turn.
+
+		let previews = refusal ? [] : steps.flatMap(s => s.previews || []);
+		if (previews.length > 0) {
+			entries.push({kind: "preview", author: p.name, images: previews});
 		}
 		let after_turn = entries.length;
 		if (sit_out) {
@@ -1283,6 +1494,7 @@ const room_prototype = {
 			for (let it of opened) {
 				this.library_opened.delete(it.name.toLowerCase());
 			}
+			this.library_unlabelled = this.library_unlabelled.filter(u => !opened.some(it => it.unlabelled === u.number));
 			this.notice(`${p.name}'s API ended their reply with a refusal, so ${p.name} has been removed from the room for the rest of the session.${withheld ? " Nothing from that reply was passed on." : ""} The room carries on.`);
 			this.warn(`${p.name} was removed after a refusal: ${refusal}.${withheld ? ` The reply's text (${withheld.length} characters) is kept in the JSONL transcript only.` : ""}`);
 			this.remove(p, "removed");
@@ -1441,7 +1653,14 @@ const room_prototype = {
 	apply_pending_host_messages: function() {
 		while (this.pending_host.length > 0) {
 			let m = this.pending_host.shift();
-			let images = (m.images || []).map(im => Object.assign({}, im, {number: ++this.image_count}));
+			let images = (m.images || []).map(im => {
+				let image = Object.assign({}, im, {number: ++this.image_count});
+				delete image.path;						// The host's own path stays out of the log;
+				if (im.path) {							// zoom_image reads the original from it.
+					this.image_origins.set(image.number, {origin: {kind: "file", path: im.path}, posted: false});
+				}
+				return image;
+			});
 			this.host_image_count += images.length;
 			let files = (m.files || []).map(f => ({name: f.name, text: f.text, lines: f.lines, tokens: f.tokens}));
 			let entry = {kind: "host", text: m.text};
@@ -1562,6 +1781,10 @@ function withhold_text(plan, action) {
 	plan.text = "";
 }
 
+function capitalise(s) {
+	return s.charAt(0).toUpperCase() + s.slice(1);
+}
+
 function response_text(response) {
 	let content = Array.isArray(response.content) ? response.content : [];
 	return content.filter(b => b.type === "text").map(b => b.text).join("\n\n");
@@ -1575,4 +1798,4 @@ function tool_result_block(tr) {
 	return block;
 }
 
-module.exports = {new_room, TOOLS, CALL_HOST_TOOL, MAX_IMAGES, MAX_RENDERS, MAX_LIBRARY_OPENS};
+module.exports = {new_room, TOOLS, CALL_HOST_TOOL, MAX_IMAGES, MAX_RENDERS, MAX_PREVIEWS, MAX_ZOOMS, MAX_LIBRARY_OPENS};

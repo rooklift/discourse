@@ -99,12 +99,12 @@ function validate_request(req) {
 		return;
 	}
 	let names = req.tools.map(t => t.name).filter(n => n !== "call_host");	// Only offered when the host is present.
-	let library = names.filter(n => n === "list_library" || n === "open_library_item");
-	assert(library.length === 0 || (library.length === 2 && names.slice(-2).join() === "list_library,open_library_item"), "both library tools, last, or neither");
+	let library = names.filter(n => ["list_library", "open_library_item", "reveal_library_item"].includes(n));
+	assert(library.length === 0 || (library.length === 3 && names.slice(-3).join() === "list_library,open_library_item,reveal_library_item"), "all three library tools, last, or none");
 	names = names.filter(n => !library.includes(n));
-	assert.deepStrictEqual(names.slice(0, 11), ["pass", "leave_room", "sit_out", "note_to_host", "room_status", "roll_dice", "shuffle", "calculate", "create_envelope", "open_envelope", "peek_envelope"]);
+	assert.deepStrictEqual(names.slice(0, 12), ["pass", "leave_room", "sit_out", "note_to_host", "room_status", "roll_dice", "shuffle", "calculate", "create_envelope", "open_envelope", "peek_envelope", "zoom_image"]);
 	assert.strictEqual(new Set(names).size, names.length, "tool names are unique");
-	assert(names.length === 11 || (names.length === 20 && names[19] === "render_svg"), "either no file tools, or all eight and render_svg");
+	assert(names.length === 12 || (names.length === 21 && names[20] === "render_svg"), "either no file tools, or all eight and render_svg");
 }
 
 // A fake backend. script(name, req, n) returns a response (or throws). Records all requests.
@@ -1453,9 +1453,10 @@ test("strict tools: required fields only, schemas within the API's strict-mode r
 	let {UTILITY_TOOLS} = require("../src/utility_tools");
 	let {TOOLS} = require("../src/room");
 	for (let has_shared of [false, true]) {
-		let all = TOOLS.concat([require("../src/room").CALL_HOST_TOOL], UTILITY_TOOLS, make_file_tools(has_shared));
+		let all = TOOLS.concat([require("../src/room").CALL_HOST_TOOL], UTILITY_TOOLS, [require("../src/zoom").make_zoom_tool(10)], make_file_tools(has_shared),
+			[require("../src/render").make_render_tool(has_shared, 10, 5)], require("../src/library").LIBRARY_TOOLS);
 		let strict = all.filter(t => t.strict);
-		assert.deepStrictEqual(strict.map(t => t.name), ["note_to_host", "shuffle", "calculate", "create_envelope", "open_envelope", "peek_envelope", "read_file", "search_files", "write_file", "append_file", "edit_file", "delete_file", "rename_file"]);
+		assert.deepStrictEqual(strict.map(t => t.name), ["note_to_host", "shuffle", "calculate", "create_envelope", "open_envelope", "peek_envelope", "zoom_image", "read_file", "search_files", "write_file", "append_file", "edit_file", "delete_file", "rename_file", "render_svg", "open_library_item", "reveal_library_item"]);
 		for (let t of all) {
 			assert.strictEqual(Boolean(t.strict), (t.input_schema.required || []).length > 0, `${t.name}: strict exactly when something is required`);
 		}
@@ -2827,6 +2828,206 @@ test("render_svg: errors, the session limit, numbering shared with the host's im
 });
 
 // ------------------------------------------------------------------------------------------------
+// Private previews of a drawing, and zoom_image.
+
+const {zoom, check_region, describe_region} = require("../src/zoom");
+const {MAX_PREVIEWS, MAX_ZOOMS} = require("../src/room");
+
+// Red on the left, blue on the right, and a small green square at (300, 50).
+
+const SVG_DOT = `<svg xmlns="http://www.w3.org/2000/svg" width="400" height="200"><rect width="200" height="200" fill="#ff0000"/><rect x="200" width="200" height="200" fill="#0000ff"/><rect x="300" y="50" width="10" height="10" fill="#00ff00"/></svg>`;
+const DOT_AREA = {left: 0.75, top: 0.25, right: 0.775, bottom: 0.3};
+
+async function assert_colour(im, expected, message) {
+	let actual = await mean_rgb(im);
+	assert(actual.every((v, i) => Math.abs(v - expected[i]) <= 16), `${message}: ${actual} isn't near ${expected}`);
+}
+
+test("render_svg preview: only its author sees it, at half size, without using a render; five each", async () => {
+	let root = temp_dir();
+	let results = [];
+	let backend = fake_backend((name, req, n) => {
+		results.push(...req.messages[req.messages.length - 1].content.filter(b => b.type === "tool_result").map(b => b.content));
+		if (name === "Opus" && n === 0) return file_step(tool("write_file", {filename: "a.svg", content: SVG_BOX}), tool("render_svg", {filename: "a.svg", preview: true}));
+		if (name === "Opus" && n === 1) return speak("Still drawing.");
+		return speak(`${name} ${n}`);
+	});
+	let cfg = make_cfg({storage_dir: root, max_turns: 4, farewell_round: false, first_speaker: "Opus", transcript_dir: temp_dir()});
+	let room = new_room(cfg, backend, {template: "x {{storage_note}}", random: () => 0});
+	let files = require("../src/transcript").attach_transcript(room, cfg);
+	await room.run();
+
+	let result = results.find(r => r.startsWith("Drew a private preview"));
+	assert.strictEqual(result, "Drew a private preview of a.svg (512x256). Only you will see it, at the start of your next turn; nothing is posted to the room, and the others aren't told. To show the room, call render_svg again without preview. You have 4 previews left this session.");
+	assert(backend.calls[0].req.system.includes("with preview, only you see it"), "the prompt mentions previews");
+
+	let kinds = room.log.map(e => e.kind);
+	assert.strictEqual(kinds.indexOf("preview"), kinds.indexOf("turn") + 1, "logged right after the turn, for the host");
+	assert(!kinds.includes("render"));
+	assert.deepStrictEqual([room.render_count, room.image_count], [0, 0], "no render used, and no image number taken");
+
+	for (let name of ["Sonnet", "Haiku"]) {
+		let seen = JSON.stringify(backend.calls.filter(c => c.name === name).map(c => c.req.messages));
+		assert(!seen.includes("\"image\"") && !seen.includes("preview") && !seen.includes("a.svg"), `${name} sees nothing of it`);
+	}
+
+	let later = backend.calls.filter(c => c.name === "Opus")[2].req.messages;
+	let own = later.findIndex(m => m.role === "assistant" && JSON.stringify(m.content).includes("Still drawing."));
+	let after = later[own + 1].content;
+	assert(after[0].text.startsWith("<notice>Your preview of a.svg in your private folder, as it was when you asked. Only you see this; nothing was posted to the room:</notice>"), after[0].text);
+	let size = await sharp(Buffer.from(after[1].source.data, "base64")).metadata();
+	assert.deepStrictEqual([after[1].type, size.width, size.height], ["image", 512, 256]);
+
+	let opus = room.get_participant("Opus");
+	assert(room.status_for(opus).content.includes(`Your private previews (render_svg with preview): ${MAX_PREVIEWS - 1} of ${MAX_PREVIEWS} left this session.`));
+	assert(room.status_for(room.get_participant("Haiku")).content.includes(`Your private previews (render_svg with preview): ${MAX_PREVIEWS} of ${MAX_PREVIEWS} left`), "counted per model");
+	assert(room.status_for(opus).content.includes(`Renders (render_svg): ${MAX_RENDERS} of ${MAX_RENDERS} left`));
+	assert(!room.status_for(null, true).content.includes("Your private previews"));
+
+	opus.preview_count = MAX_PREVIEWS;
+	let over = await room.run_render(opus, {filename: "a.svg", preview: true}, {renders: [], previews: []});
+	assert.strictEqual(over.content, `Error: You've already had ${MAX_PREVIEWS} previews this session, which is the limit. Rendering without preview still works, and shows the room.`);
+	let shown = await room.run_render(opus, {filename: "a.svg"}, {renders: [], previews: []});
+	assert(shown.content.startsWith("Rendered a.svg as Image 1 (1024x512)."), shown.content);
+	room.render_count = MAX_RENDERS;
+	opus.preview_count = 0;
+	let spare = await room.run_render(opus, {filename: "a.svg", preview: true}, {renders: [], previews: []});
+	assert(!spare.is_error, "a preview doesn't need one of the room's renders");
+
+	let entry = fs.readFileSync(files.jsonl_path, "utf8").trim().split("\n").map(JSON.parse).find(e => e.kind === "preview");
+	assert(entry.images[0].file.endsWith("-images/preview-Opus-1.png") && !entry.images[0].data, "saved as a file of its own");
+	assert(fs.existsSync(path.join(path.dirname(files.jsonl_path), entry.images[0].file)));
+	let md = fs.readFileSync(files.md_path, "utf8");
+	assert(md.includes(`![Private preview 1 for Opus: a.svg, seen only by Opus](${entry.images[0].file})`), md);
+	assert(md.includes("Opus drew a private preview of a.svg (512x256, about 190 tokens)."));
+});
+
+test("zoom: areas are checked, cut upright from the original, and a zoom of a zoom goes back to it", async () => {
+	assert.throws(() => check_region({left: 0, top: 0, right: 0.5}), /must all be numbers, as fractions of the image from 0 to 1/);
+	assert.throws(() => check_region({left: 25, top: 0, right: 45, bottom: 1}), /left is 25, but the edges are fractions of the image, from 0 to 1/);
+	assert.throws(() => check_region({left: 0.5, top: 0, right: 0.5, bottom: 1}), /right must be more than left, and bottom more than top/);
+	assert.throws(() => check_region({left: 0.5, top: 0, right: 0.505, bottom: 1}), /the area is too small/);
+	assert.throws(() => check_region(null), /must all be numbers/);
+	assert.deepStrictEqual(check_region({left: 0, top: 0, right: 1, bottom: 1, extra: 1}), {left: 0, top: 0, right: 1, bottom: 1});
+	assert.strictEqual(describe_region({left: 0.25, top: 0.4, right: 0.45, bottom: 0.625}), "from 25% to 45% of the way across, and 40% to 62.5% of the way down");
+
+	let dir = temp_dir();
+	let png = await sharp(Buffer.from(SVG_DOT)).png().toBuffer();
+	let big = path.join(dir, "big.jpg");
+	await sharp(png).resize(4000, 2000, {kernel: "nearest"}).jpeg({quality: 95}).toFile(big);
+	let turned = path.join(dir, "turned.jpg");						// Stored on its side, with EXIF saying so.
+	await sharp(png).rotate(270).withMetadata({orientation: 6}).jpeg({quality: 95}).toFile(turned);
+
+	let half = await zoom({kind: "file", path: big}, {left: 0, top: 0, right: 0.5, bottom: 1});
+	assert.deepStrictEqual([half.image.width, half.image.height, half.image.media_type], [1024, 1024, "image/jpeg"], "a large area is reduced to the long edge");
+	assert.strictEqual(half.detail, "cut from the original file, which has 2000x2000 pixels there");
+	await assert_colour(half.image, [255, 0, 0], "the left half");
+	assert.strictEqual(half.image.tokens, 37 * 37);
+
+	let dot = await zoom({kind: "file", path: big}, DOT_AREA);
+	assert.deepStrictEqual([dot.image.width, dot.image.height], [512, 512], "a small one is enlarged");
+	assert.strictEqual(dot.detail, "cut from the original file, which has only 100x100 pixels there, so it's enlarged");
+	await assert_colour(dot.image, [0, 255, 0], "the dot, whole");
+
+	let upright = await zoom({kind: "file", path: turned}, {left: 0, top: 0, right: 0.5, bottom: 1});
+	await assert_colour(upright.image, [255, 0, 0], "the left half as it was shown, not as it was stored");
+	let tiny = await zoom({kind: "file", path: turned}, DOT_AREA);
+	assert.deepStrictEqual([tiny.image.width, tiny.image.height], [80, 80], "enlarged at most eightfold");
+
+	let drawn = await zoom({kind: "svg", text: SVG_DOT}, {left: 0.5, top: 0, right: 1, bottom: 1});
+	assert.deepStrictEqual([drawn.image.width, drawn.image.height, drawn.image.media_type, drawn.detail], [1024, 1024, "image/png", "drawn again from the SVG at this size"]);
+	await assert_colour(drawn.image, [0, 0, 254], "the right half, less one small dot");
+	let inner = await zoom({kind: "svg", text: SVG_DOT, region: {left: 0.5, top: 0, right: 1, bottom: 1}}, {left: 0.5, top: 0.25, right: 0.55, bottom: 0.3});
+	assert.deepStrictEqual(Object.values(inner.region).map(v => Math.round(v * 1000) / 1000), [0.75, 0.25, 0.775, 0.3], "an area of an area is an area of the original");
+	await assert_colour(inner.image, [0, 255, 0], "which is the dot again");
+
+	fs.unlinkSync(big);
+	await assert.rejects(zoom({kind: "file", path: big}, DOT_AREA), /its original file can no longer be read/);
+	await assert.rejects(zoom({kind: "svg", text: "not a drawing"}, DOT_AREA), /its SVG couldn't be read/);
+});
+
+test("zoom_image in the room: cut from the host's original, posted for everyone, and only of what the room has seen", async () => {
+	let root = temp_dir();
+	let dir = temp_dir();
+	let big = path.join(dir, "big.jpg");
+	await sharp(await sharp(Buffer.from(SVG_DOT)).png().toBuffer()).resize(4000, 2000, {kernel: "nearest"}).jpeg({quality: 95}).toFile(big);
+	let photo = await prepare_image(big);
+	assert.strictEqual(photo.path, big);
+
+	let results = [];
+	let backend = fake_backend((name, req, n) => {
+		results.push(...req.messages[req.messages.length - 1].content.filter(b => b.type === "tool_result").map(b => b.content));
+		if (name === "Opus" && n === 0) return file_step(
+			tool("zoom_image", Object.assign({image: 1}, DOT_AREA)),
+			tool("write_file", {filename: "d.svg", content: SVG_DOT}),
+			tool("render_svg", {filename: "d.svg"}),
+			tool("zoom_image", Object.assign({image: 3}, DOT_AREA)),
+			tool("zoom_image", {image: 1, left: 75, top: 25, right: 78, bottom: 30}),
+			tool("zoom_image", Object.assign({image: 9}, DOT_AREA)),
+			tool("zoom_image", DOT_AREA));
+		if (name === "Opus" && n === 1) return speak("A closer look.");
+		if (name === "Sonnet" && n === 0) return file_step(
+			tool("zoom_image", {image: 2, left: 0, top: 0, right: 0.5, bottom: 0.5}),
+			tool("zoom_image", {image: 3, left: 0.5, top: 0, right: 1, bottom: 1}));
+		if (name === "Sonnet" && n === 1) return speak("Closer still.");
+		if (name === "Haiku" && n === 0) return file_step(tool("write_file", {filename: "e.svg", content: SVG_BOX}), tool("render_svg", {filename: "e.svg"}));
+		if (name === "Haiku" && n === 1) return {content: [], stop_reason: "refusal", usage: usage()};
+		return speak(`${name} ${n}`);
+	});
+	let cfg = make_cfg({storage_dir: root, host_present: true, max_turns: 3, farewell_round: false, first_speaker: "Opus", transcript_dir: temp_dir()});
+	let room = new_room(cfg, backend, {template: "x", random: () => 0});
+	let files = require("../src/transcript").attach_transcript(room, cfg);
+	room.host_say("A photo.", [photo]);
+	await room.run();
+
+	let area = "the area from 75% to 77.5% of the way across, and 25% to 30% of the way down, cut from the original file, which has only 100x100 pixels there, so it's enlarged";
+	assert(results.includes(`Zoomed into Image 1, as Image 2 (512x512): ${area}. It will be posted to the room after your message, and you'll see it then, along with everyone else. The room has ${MAX_ZOOMS - 1} zooms left this session.`), results.join("\n"));
+	assert(results.includes("Error: There's no Image 3 in the room yet: it's posted after your message, so you can zoom into it from your next turn on."));
+	assert(results.includes("Error: Left is 75, but the edges are fractions of the image, from 0 to 1 (0.5 is the middle), not pixels or percentages."));
+	assert(results.includes("Error: There's no Image 9 in the room."));
+	assert(results.includes("Error: Say which image, by its number: 3 for Image 3."));
+
+	assert.deepStrictEqual(room.log.filter(e => ["host", "render", "zoom"].includes(e.kind)).map(e => [e.kind, e.author || "", e.images.map(im => im.number)]),
+		[["host", "", [1]], ["render", "Opus", [3]], ["zoom", "Opus", [2]], ["zoom", "Sonnet", [4, 5]]], "Haiku's refused drawing was never posted");
+	assert(!Object.hasOwn(room.log.find(e => e.kind === "host").images[0], "path"), "the host's path isn't in the log");
+
+	let sonnet = backend.calls.find(c => c.name === "Sonnet").req.messages.flatMap(m => m.content);
+	let i = sonnet.findIndex(b => b.type === "text" && b.text.includes("a closer look at Image 1"));
+	assert(sonnet[i].text.endsWith(`<notice>Image 2, a closer look at Image 1, asked for by Opus: ${area}:</notice>`), sonnet[i].text);
+	await assert_colour(sonnet[i + 1].source, [0, 255, 0], "everyone gets the dot from the original");
+	assert.strictEqual(sonnet.filter(b => b.type === "image").length, 3, "the photo, the drawing and the zoom");
+
+	let opus_later = room.build_view(room.get_participant("Opus")).messages.flatMap(m => m.content).filter(b => b.type === "text").map(b => b.text).join("\n");
+	assert(opus_later.includes("<notice>Image 2, a closer look at Image 1, asked for by you:"), "its author sees it after the turn, like everyone");
+	assert(opus_later.includes("<notice>Image 5, a closer look at Image 3, asked for by Sonnet: the area from 50% to 100% of the way across, and 0% to 100% of the way down, drawn again from the SVG at this size:</notice>"));
+
+	let again = room.log.find(e => e.kind === "zoom" && e.author === "Sonnet").images[0];
+	assert.deepStrictEqual([again.number, again.of, again.detail], [4, 2, "cut from the original file, which has only 50x50 pixels there, so it's enlarged"], "a zoom into a zoom goes back to the original");
+
+	let opus = room.get_participant("Opus");
+	let refused = await room.run_zoom(opus, Object.assign({image: 6}, DOT_AREA), {zooms: []});
+	assert.strictEqual(refused.content, "Error: There's no Image 6 in the room.", "a drawing from a refused turn can't be reached by zooming");
+	assert(room.status_for(opus).content.includes(`Zooms (zoom_image): ${MAX_ZOOMS - 3} of ${MAX_ZOOMS} left this session.`));
+	assert.strictEqual(room.images_left(), MAX_IMAGES - 1, "zooms don't use up the host's images");
+
+	fs.unlinkSync(big);
+	let gone = await room.run_zoom(opus, Object.assign({image: 1}, DOT_AREA), {zooms: []});
+	assert.strictEqual(gone.content, "Error: Image 1 couldn't be zoomed into: its original file can no longer be read.");
+	assert(room.log.some(e => e.kind === "warning" && e.text.startsWith("zoom_image: Image 1 couldn't be zoomed into")), "the host is told");
+	room.zoom_count = MAX_ZOOMS;
+	let over = await room.run_zoom(opus, Object.assign({image: 3}, DOT_AREA), {zooms: []});
+	assert.strictEqual(over.content, `Error: The room has already zoomed into ${MAX_ZOOMS} images this session, which is its limit.`);
+
+	let jsonl = fs.readFileSync(files.jsonl_path, "utf8");
+	assert(!jsonl.includes(dir) && !JSON.stringify(backend.calls).includes(dir), "where the host keeps the photo reaches neither the transcript nor the models");
+	let entry = jsonl.trim().split("\n").map(JSON.parse).find(e => e.kind === "zoom");
+	assert(entry.images[0].file.endsWith("-images/image-2.jpg") && !entry.images[0].data && entry.images[0].of === 1);
+	let md = fs.readFileSync(files.md_path, "utf8");
+	assert(md.includes(`![Image 2: a closer look at Image 1, asked for by Opus](${entry.images[0].file})`), "the Markdown shows it");
+	assert(md.includes("Opus zoomed into Image 1 as Image 2 (from 75% to 77.5% of the way across, and 25% to 30% of the way down; 512x512, about 361 tokens)."));
+});
+
+// ------------------------------------------------------------------------------------------------
 // The library: things the host has collected, for the models to open.
 
 const {load_library, catalogue, find_item} = require("../src/library");
@@ -2973,6 +3174,96 @@ test("library: a refused turn's item is never shown and can still be opened; the
 	let none = new_room(make_cfg({library_dir: empty}), fake_backend(() => speak("hi")), {template: "x {{library_note}}", random: () => 0});
 	assert(!none.participants[0].tools.some(t => t.name === "list_library"), "an empty library offers no tools");
 	assert.strictEqual(none.participants[0].system, "x", "and isn't mentioned");
+});
+
+test("library, unlabelled: the others get an item without its name or description until anyone reveals it", async () => {
+	let dir = await make_library(["parable.txt: A parable about a gatekeeper.", "lighthouse.jpg: A photograph of a lighthouse.", "other.txt: Another."],
+		{"parable.txt": PARABLE, "lighthouse.jpg": "IMAGE", "other.txt": "Something else."});
+	let results = [];
+	let backend = fake_backend((name, req, n) => {
+		results.push(...req.messages[req.messages.length - 1].content.filter(b => b.type === "tool_result").map(b => `${name}: ${b.content}`));
+		if (name === "Opus" && n === 0) return file_step(tool("open_library_item", {filename: "lighthouse.jpg", unlabelled: true}), tool("open_library_item", {filename: "parable.txt", unlabelled: true}), tool("reveal_library_item", {item: 1}));
+		if (name === "Opus" && n === 1) return speak("What do you make of these?");
+		if (name === "Sonnet" && n === 0) return file_step(tool("list_library", {}), tool("open_library_item", {filename: "lighthouse.jpg"}), tool("reveal_library_item", {item: 3}), tool("reveal_library_item", {}));
+		if (name === "Sonnet" && n === 1) return speak("A tower, I think.");
+		if (name === "Haiku" && n === 0) return file_step(tool("reveal_library_item", {item: 1}), tool("reveal_library_item", {item: 1}));
+		if (name === "Haiku" && n === 1) return speak("Now we know.");
+		if (name === "Opus" && n === 2) return file_step(tool("list_library", {}));
+		return speak(`${name} ${n}`);
+	});
+	let cfg = make_cfg({library_dir: dir, max_turns: 5, farewell_round: false, first_speaker: "Opus", transcript_dir: temp_dir()});
+	let room = new_room(cfg, backend, {template: "x {{library_note}}", random: () => 0});
+	let files = require("../src/transcript").attach_transcript(room, cfg);
+	await room.run();
+
+	assert(backend.calls[0].req.system.includes("It can show an item unlabelled, without its name or description, until someone calls reveal_library_item."));
+	let said = (start) => results.find(r => r.startsWith(start)) || assert.fail(`${start}\n---\n${results.join("\n")}`);
+	assert(said("Opus: You opened lighthouse.jpg from the library. It will be shown to everyone, you included, after your message, as Image 1. The others get it without its name or description, as unlabelled item 1, so keep those out of your message too; anyone can show them later with reveal_library_item."));
+	assert(said("Opus: You opened parable.txt from the library. The others will see it after your message. The others get it without its name or description, as unlabelled item 2").includes(`<file name="parable.txt">`), "the opener still reads the text at once");
+	said("Opus: Error: There's no unlabelled item 1 in the room yet: it's shown after your message.");
+
+	// What Sonnet was sent before anything was revealed: the items, and nothing that names them.
+
+	let sonnet = backend.calls.find(c => c.name === "Sonnet").req.messages.flatMap(m => m.content);
+	let text = sonnet.filter(b => b.type === "text").map(b => b.text).join("\n");
+	assert(text.includes("<notice>Image 1, from the library, opened by Opus without its name or description, as unlabelled item 1:</notice>"), text);
+	assert(text.includes(`<notice>Opus opened an item from the library without its name or description, as unlabelled item 2:</notice>\n<file name="unlabelled item 2">\n${PARABLE.trim()}\n</file>`));
+	assert.strictEqual(sonnet.filter(b => b.type === "image").length, 1);
+	for (let giveaway of ["lighthouse", "parable.txt", "A parable about", "A photograph"]) {
+		assert(!text.includes(giveaway), `Sonnet wasn't told "${giveaway}"`);
+	}
+
+	let shelf = said("Sonnet: The library has 3 items");
+	assert(shelf.includes("- parable.txt (text, about 150 words): A parable about a gatekeeper.\n- lighthouse.jpg (image): A photograph of a lighthouse."), "the catalogue doesn't say which items they are");
+	assert(shelf.includes("2 items above are open in the room unlabelled, and aren't marked as opened until someone reveals them.\n\n8 more can be opened"), shelf);
+	said("Sonnet: Error: lighthouse.jpg has already been opened this session, unlabelled, so it's already in everyone's view, above.");
+	said("Sonnet: Error: There's no unlabelled item 3 in the room.");
+	said("Sonnet: Error: Say which unlabelled item, by its number: 1 for unlabelled item 1.");
+
+	said("Haiku: Revealed to everyone: unlabelled item 1 (Image 1), opened by Opus, is lighthouse.jpg, A photograph of a lighthouse.");
+	said("Haiku: Error: Unlabelled item 1 has already been revealed: it's lighthouse.jpg, A photograph of a lighthouse.");
+
+	let opus_later = backend.calls.filter(c => c.name === "Opus").pop().req.messages.flatMap(m => m.content).filter(b => b.type === "text").map(b => b.text).join("\n");
+	assert(opus_later.includes("<notice>Image 1, from the library, opened by you as unlabelled item 1 (the others weren't given its name or description): lighthouse.jpg, A photograph of a lighthouse.</notice>"));
+	assert(opus_later.includes("<notice>Haiku revealed unlabelled item 1 (Image 1), which Opus opened from the library: it's lighthouse.jpg, A photograph of a lighthouse.</notice>"), "everyone is told");
+	let shelf_later = said("Opus: The library has 3 items");
+	assert(shelf_later.includes("- parable.txt (text, about 150 words; opened by you, as unlabelled item 2, this session)"), shelf_later);
+	assert(shelf_later.includes("- lighthouse.jpg (image; opened by Opus this session)") && !shelf_later.includes("open in the room unlabelled"), "once revealed, it's marked like any other");
+
+	let sonnet_now = room.build_view(room.get_participant("Sonnet")).messages.flatMap(m => m.content).filter(b => b.type === "text").map(b => b.text).join("\n");
+	let first = sonnet_now.indexOf("opened by Opus without its name or description, as unlabelled item 1:");
+	assert(first > 0 && sonnet_now.indexOf("Haiku revealed unlabelled item 1") > first, "the first notice stays as it was; the reveal is a later one");
+	assert(!sonnet_now.includes("opened by Opus: lighthouse.jpg"));
+
+	let again = await room.open_library_item(room.get_participant("Opus"), {filename: "parable.txt"}, {library: []});
+	assert.strictEqual(again.content, "Error: parable.txt has already been opened this session, by you, as unlabelled item 2, so it's already in everyone's view, above.");
+	assert(room.status_for(room.get_participant("Haiku")).content.includes(`Library: ${MAX_LIBRARY_OPENS - 2} of ${MAX_LIBRARY_OPENS} openings left`));
+
+	// The host's records always name the item.
+
+	let entry = fs.readFileSync(files.jsonl_path, "utf8").trim().split("\n").map(JSON.parse).find(e => e.kind === "library");
+	assert.deepStrictEqual(entry.items.map(it => [it.name, it.unlabelled]), [["lighthouse.jpg", 1], ["parable.txt", 2]]);
+	let md = fs.readFileSync(files.md_path, "utf8");
+	assert(md.includes(`![Image 1: lighthouse.jpg (library), opened by Opus, unlabelled (item 1)](${entry.items[0].file})`), md);
+	assert(md.includes("<details><summary>Library: parable.txt, opened by Opus, unlabelled (item 2)</summary>"));
+	assert(md.includes("Opus opened lighthouse.jpg from the library, unlabelled (item 1), as Image 1") && md.includes("Haiku revealed unlabelled item 1 (Image 1) as lighthouse.jpg."));
+});
+
+test("library, unlabelled: an item from a refused turn is forgotten, and can't be revealed", async () => {
+	let dir = await make_library(["parable.txt: A parable.", "lighthouse.jpg: A photograph of a lighthouse."], {"parable.txt": PARABLE, "lighthouse.jpg": "IMAGE"});
+	let backend = fake_backend((name, req, n) => {
+		if (name === "Opus" && n === 0) return file_step(tool("open_library_item", {filename: "lighthouse.jpg", unlabelled: true}));
+		if (name === "Opus" && n === 1) return {content: [], stop_reason: "refusal", usage: usage()};
+		return speak(`${name} ${n}`);
+	});
+	let room = new_room(make_cfg({library_dir: dir, max_turns: 3, farewell_round: false, first_speaker: "Opus"}), backend, {template: "x", random: () => 0});
+	await room.run();
+	let sonnet = room.get_participant("Sonnet");
+	assert.strictEqual(room.reveal_library_item(sonnet, {item: 1}).content, "Error: There's no unlabelled item 1 in the room.");
+	assert.strictEqual((await room.run_zoom(sonnet, {image: 1, left: 0, top: 0, right: 1, bottom: 1}, {zooms: []})).content, "Error: There's no Image 1 in the room.", "nor reached by zooming");
+	assert(!room.list_library(sonnet).content.includes("unlabelled"), "and the catalogue has nothing to hide");
+	let next = await room.open_library_item(sonnet, {filename: "parable.txt", unlabelled: true}, {library: []});
+	assert(next.content.includes("as unlabelled item 1,"), "the number is free again");
 });
 
 test("library_dir: the default is off if missing; one named in the config is warned about if missing", () => {
