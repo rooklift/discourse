@@ -102,9 +102,9 @@ function validate_request(req) {
 	let library = names.filter(n => ["list_library", "open_library_item", "reveal_library_item"].includes(n));
 	assert(library.length === 0 || (library.length === 3 && names.slice(-3).join() === "list_library,open_library_item,reveal_library_item"), "all three library tools, last, or none");
 	names = names.filter(n => !library.includes(n));
-	assert.deepStrictEqual(names.slice(0, 12), ["pass", "leave_room", "sit_out", "note_to_host", "room_status", "roll_dice", "shuffle", "calculate", "create_envelope", "open_envelope", "peek_envelope", "zoom_image"]);
+	assert.deepStrictEqual(names.slice(0, 15), ["pass", "leave_room", "sit_out", "note_to_host", "room_status", "roll_dice", "shuffle", "calculate", "create_envelope", "open_envelope", "peek_envelope", "start_round", "round_action", "deal", "zoom_image"]);
 	assert.strictEqual(new Set(names).size, names.length, "tool names are unique");
-	assert(names.length === 12 || (names.length === 21 && names[20] === "render_svg"), "either no file tools, or all eight and render_svg");
+	assert(names.length === 15 || (names.length === 24 && names[23] === "render_svg"), "either no file tools, or all eight and render_svg");
 }
 
 // A fake backend. script(name, req, n) returns a response (or throws). Records all requests.
@@ -1329,6 +1329,229 @@ test("envelopes in the room: created in secret, opened in public, sealed ones op
 });
 
 // ------------------------------------------------------------------------------------------------
+// Rounds and deals, both built on envelopes.
+
+test("rounds: one envelope each, nothing opened or looked into until all are in, then revealed together", () => {
+	let {new_envelopes, envelope_status} = require("../src/utility_tools");
+	let envelopes = new_envelopes();
+	let roster = ["Opus", "Sonnet", "Haiku", "Luna"];
+	let present = roster.slice();
+	let run = (who, name, input) => run_utility_tool({name, input}, who, {envelopes, roster, present});
+
+	let r = run("Opus", "start_round", {label: " round 1   guess "});
+	assert(r.announce.startsWith("Opus started round 1: \"round 1 guess\", for Opus, Sonnet, Haiku and Luna. Those in it: each files one envelope in it (create_envelope with round 1)"), r.announce);
+	assert(r.content.endsWith("You're in it, so file yours too."));
+	assert.strictEqual(run("Opus", "start_round", {label: "x", participants: ["Opus", "Nobody"]}).content, "Error: There's nobody called Nobody here. In the room: Opus, Sonnet, Haiku and Luna.");
+	assert.strictEqual(run("Opus", "start_round", {label: "x", participants: ["luna", "@Luna"]}).content, "Error: Luna is listed twice in participants.");
+	for (let bad of [{label: ""}, {label: "x", participants: []}, {label: "x", participants: "Opus"}, {label: "x", participants: [3]}, {}]) {
+		assert.strictEqual(run("Opus", "start_round", bad).is_error, true, JSON.stringify(bad));
+	}
+	assert.strictEqual(envelopes.rounds.length, 1, "a refused round isn't started");
+
+	r = run("Sonnet", "create_envelope", {label: "guess", content: "a heron", round: 1});
+	assert.strictEqual(r.announce, "Sonnet filed envelope #1 in round 1 (\"round 1 guess\"): \"guess\". Still to file: Opus, Haiku and Luna.");
+	assert(!r.summary.includes("heron") && r.content.includes("keep the contents out of your message"));
+	run("Opus", "create_envelope", {label: "guess", content: "a crane", round: 1});
+
+	// Nobody opens one, or looks inside another's; and who's missing is said by name only.
+
+	assert.strictEqual(run("Haiku", "open_envelope", {numbers: [1]}).content, "Error: Envelope #1 was filed in round 1 (\"round 1 guess\"), so it opens with the round: round_action, with \"reveal\".");
+	assert.strictEqual(run("Haiku", "peek_envelope", {numbers: [1]}).content, "Error: Envelope #1 was filed in a round, so only Sonnet can look inside until the round is revealed.");
+	assert(run("Sonnet", "peek_envelope", {numbers: [1]}).content.includes("a heron"), "your own, you can check");
+	r = run("Haiku", "round_action", {round: 1, action: "reveal"});
+	assert.strictEqual(r.content, "Error: Round 1 (\"round 1 guess\") can't be revealed yet: still to file, Haiku and Luna. Filed so far: Opus and Sonnet.");
+	assert.deepStrictEqual(envelope_status(envelopes, present), ["Round 1 (\"round 1 guess\") is open: filed, Opus and Sonnet; still to file, Haiku and Luna."]);
+
+	// A change of mind is a new envelope, and the old one is shown too.
+
+	r = run("Sonnet", "create_envelope", {label: "guess, revised", content: "a stork", round: 1});
+	assert.strictEqual(r.announce, "Sonnet filed envelope #3 in round 1 (\"round 1 guess\"): \"guess, revised\". It replaces Sonnet's envelope #1; both will be shown when the round is revealed. Still to file: Haiku and Luna.");
+	assert.strictEqual(run("Sonnet", "create_envelope", {label: "x", content: "y", round: 1, sealed: true}).content, "Error: An envelope filed in a round can't be sealed: the round opens them all together.");
+	assert.strictEqual(run("Sonnet", "round_action", {round: 1, action: "withdraw"}).is_error, true, "what's filed stays filed");
+
+	// Someone who withdraws, or is sitting out, isn't waited for.
+
+	r = run("Haiku", "round_action", {round: 1, action: "withdraw"});
+	assert.strictEqual(r.announce, "Haiku withdrew from round 1 (\"round 1 guess\"), and won't file. Still to file: Luna.");
+	present.splice(present.indexOf("Luna"), 1);
+	assert.deepStrictEqual(envelope_status(envelopes, present), ["Round 1 (\"round 1 guess\") is open: filed, Opus and Sonnet; withdrawn, Haiku; not waited for (left or sitting out), Luna."]);
+	r = run("Opus", "round_action", {round: 1, action: "reveal"});
+	assert.strictEqual(r.announce, "Opus revealed round 1 (\"round 1 guess\"): Opus's envelope #2 (\"guess\"): a crane; and Sonnet's envelope #3 (\"guess, revised\"): a stork; and Sonnet's earlier envelope #1 (\"guess\"), replaced by #3: a heron. Not in it: Haiku withdrew; Luna didn't file (left or sitting out)");
+	assert(envelopes.list.every(e => e.opened));
+	assert.strictEqual(run("Luna", "create_envelope", {label: "late", content: "x", round: 1}).content, "Error: Round 1 (\"round 1 guess\") has already been revealed.");
+	assert.strictEqual(run("Opus", "round_action", {round: 1, action: "reveal"}).is_error, true);
+	assert.deepStrictEqual(envelope_status(envelopes, present), []);
+
+	// Calling one off: nothing is shown, then or later.
+
+	present.push("Luna");
+	run("Luna", "start_round", {label: "votes", participants: ["Luna", "Opus"]});
+	assert.strictEqual(run("Haiku", "create_envelope", {label: "vote", content: "x", round: 2}).content, "Error: You're not in round 2 (\"votes\"): it's for Luna and Opus.");
+	assert.strictEqual(run("Haiku", "round_action", {round: 2, action: "withdraw"}).is_error, true);
+	assert.strictEqual(run("Luna", "round_action", {round: 2, action: "reveal"}).content, "Error: Round 2 (\"votes\") can't be revealed yet: still to file, Luna and Opus.");
+	run("Luna", "create_envelope", {label: "vote", content: "Opus did it", round: 2});
+	r = run("Opus", "create_envelope", {label: "vote", content: "Luna did it", round: 2});
+	assert(r.announce.endsWith("Everyone has filed, so round 2 can be revealed."), r.announce);
+	r = run("Haiku", "round_action", {round: 2, action: "abort"});
+	assert.strictEqual(r.announce, "Haiku aborted round 2 (\"votes\"), without revealing it. The 2 envelopes filed in it stay closed for good.");
+	assert(!r.announce.includes("did it") && !r.content.includes("did it"));
+	assert.strictEqual(run("Luna", "open_envelope", {numbers: [4]}).content, "Error: Envelope #4 was filed in round 2 (\"votes\"), which was aborted, so it stays closed.");
+	assert.strictEqual(run("Luna", "round_action", {round: 2, action: "reveal"}).content, "Error: Round 2 (\"votes\") was aborted.");
+	assert.strictEqual(envelopes.unopened().length, 2, "kept for the host's transcript when the room closes");
+
+	run("Luna", "start_round", {label: "empty"});
+	assert.strictEqual(run("Luna", "round_action", {round: 3, action: "abort"}).announce, "Luna aborted round 3 (\"empty\"), without revealing it. Nothing had been filed.");
+	for (let bad of [{round: 9, action: "reveal"}, {round: "1", action: "reveal"}, {round: 1, action: "open"}, {}]) {
+		assert.strictEqual(run("Opus", "round_action", bad).is_error, true, JSON.stringify(bad));
+	}
+	run("Luna", "create_envelope", {label: "an ordinary one", content: "x", sealed: true});
+	assert.deepStrictEqual(envelope_status(envelopes, present), ["Closed envelopes: #6 (Luna, \"an ordinary one\", sealed)."], "envelopes in a round are listed with it, not here");
+});
+
+test("deal: shuffled by the room, each hand known only to its holder, and the whole deal kept for later", () => {
+	let {new_envelopes, envelope_status} = require("../src/utility_tools");
+	let envelopes = new_envelopes();
+	let roster = ["Opus", "Sonnet", "Haiku", "Luna"];
+	let run = (who, input, random_int) => run_utility_tool({name: "deal", input}, who, {envelopes, roster, present: roster, random_int});
+
+	let r = run("Opus", {label: "roles", items: ["villager", "villager", "wolf", "seer"], to: ["Sonnet", "haiku", "Opus"]}, (lo, hi) => lo);
+	assert.deepStrictEqual(r.entry.hands, {Sonnet: ["villager"], Haiku: ["wolf"], Opus: ["seer"]}, "a Fisher-Yates shuffle, dealt in the order listed");
+	assert.deepStrictEqual(r.entry.undealt, ["villager"]);
+	assert.strictEqual(r.content, "You dealt \"roles\": one card each to Sonnet, Haiku and Opus. The room shuffled your list, so nobody, you included, has seen who got what; each of them has been shown their own, privately. Your own: seer. One card wasn't dealt, and stays hidden. The whole deal is in envelope #1, which nobody can look inside; anyone can open it, for everyone, when it's time to show who had what.");
+	assert.strictEqual(r.entry.text, "Opus dealt \"roles\": one card each to Sonnet, Haiku and Opus, from a list only Opus has seen. The room shuffled it, so nobody, Opus included, knows who got what. One card wasn't dealt, and stays hidden. The whole deal is in envelope #1, which nobody can look inside; anyone can open it, for everyone, when it's time to show who had what.");
+	assert.strictEqual(r.summary, "dealt \"roles\", one card each to Sonnet, Haiku and Opus, from 4 (envelope #1)");
+	assert(!/wolf|seer|villager/.test(r.summary + r.announce + r.entry.text), "nothing public names a card");
+
+	for (let who of roster) {
+		assert.strictEqual(run_utility_tool({name: "peek_envelope", input: {numbers: [1]}}, who, {envelopes}).content, "Error: Envelope #1 holds a deal, so nobody can look inside it: it can only be opened, for everyone.");
+	}
+	assert.deepStrictEqual(envelope_status(envelopes, roster), ["Closed envelopes: #1 (Opus, \"deal: roles\", a deal)."]);
+	let opened = run_utility_tool({name: "open_envelope", input: {numbers: [1]}}, "Luna", {envelopes});
+	assert.strictEqual(opened.announce, "Luna opened Opus's envelope #1 (\"deal: roles\"): Sonnet: villager; Haiku: wolf; Opus: seer; not dealt: villager");
+
+	r = run("Luna", {label: "hands", items: ["a", "b", "c", "d", "e", "f"], to: ["Opus", "Sonnet"], each: 3}, (lo, hi) => lo);
+	assert.deepStrictEqual([r.entry.hands.Opus.length, r.entry.hands.Sonnet.length, r.entry.undealt.length], [3, 3, 0]);
+	assert(r.content.includes("3 cards each to Opus and Sonnet.") && !r.content.includes("Your own") && !r.content.includes("dealt, and stay"), r.content);
+	assert.strictEqual(run("Luna", {label: "x", items: ["a", "b"], to: ["Opus", "Sonnet"], each: 2}).content, "Error: 4 cards are needed (2 each for Opus and Sonnet), but items lists only 2.");
+	assert.strictEqual(run("Luna", {label: "x", items: ["a", "b"], to: ["Opus", "Terra"]}).content, "Error: There's nobody called Terra here. In the room: Opus, Sonnet, Haiku and Luna.");
+	for (let bad of [{label: "x", items: [], to: ["Opus"]}, {label: "x", items: ["a"], to: []}, {label: "", items: ["a"], to: ["Opus"]}, {label: "x", items: ["a", 2], to: ["Opus"]},
+		{label: "x", items: ["a"], to: ["Opus"], each: 0}, {label: "x", items: "a", to: ["Opus"]}, {label: "x", items: ["a", "b"], to: ["Opus", "Opus"]}, {}]) {
+		assert.strictEqual(run("Luna", bad).is_error, true, JSON.stringify(bad));
+	}
+	assert.strictEqual(envelopes.list.length, 2, "a refused deal leaves no envelope");
+
+	// The wolf turns up everywhere, about equally often.
+
+	let wolves = {Opus: 0, Sonnet: 0, Haiku: 0, Luna: 0};
+	for (let i = 0; i < 400; i++) {
+		let hands = run_utility_tool({name: "deal", input: {label: "roles", items: ["villager", "villager", "villager", "wolf"], to: roster}}, "Opus", {envelopes: new_envelopes(), roster}).entry.hands;
+		wolves[roster.find(n => hands[n][0] === "wolf")]++;
+	}
+	assert(Object.values(wolves).every(n => n > 60 && n < 140), JSON.stringify(wolves));
+});
+
+test("rounds and deals in the room: private cards, a round that doesn't wait for someone sitting out, and status for all", async () => {
+	let results = [];
+	let statuses = {};
+	let backend = fake_backend((name, req, n) => {
+		let last = req.messages[req.messages.length - 1].content.filter(b => b.type === "tool_result").map(b => b.content);
+		results.push(...last.map(r => `${name}: ${r}`));
+		if (name === "Opus" && n === 0) return file_step(tool("deal", {label: "secret words", items: ["heron", "heron", "FAKE"], to: ["Opus", "Sonnet", "Haiku"]}), tool("start_round", {label: "who is the fake"}));
+		if (name === "Opus" && n === 1) return speak("Cards are out. Vote when ready.");
+		if (name === "Sonnet" && n === 0) return file_step(tool("create_envelope", {label: "vote", content: "Haiku", round: 1}), tool("room_status", {}));
+		if (name === "Sonnet" && n === 1) return speak("Voted.");
+		if (name === "Haiku" && n === 0) return {content: [{type: "text", text: "I'll sit this one out."}, tool("sit_out", {})], stop_reason: "tool_use", usage: usage()};
+		if (name === "Opus" && n === 2) return file_step(tool("create_envelope", {label: "vote", content: "Sonnet", round: 1}), tool("round_action", {round: 1, action: "reveal"}), tool("open_envelope", {numbers: [1]}));
+		if (name === "Opus" && n === 3) return speak("All shown.");
+		return speak(`${name} ${n}`);
+	}, {before_reply: (name, req, n) => {
+		statuses[`${name} ${n}`] = last_user_text(req);
+	}});
+	let cfg = make_cfg({max_turns: 5, farewell_round: false, first_speaker: "Opus", transcript_dir: temp_dir()});
+	let seq = [2, 0];								// Fisher-Yates picks: the deck stays heron, heron, FAKE.
+	let room = new_room(cfg, backend, {template: "x", random: () => 0});
+	let files = require("../src/transcript").attach_transcript(room, cfg);
+	let real = require("crypto").randomInt;
+	require("crypto").randomInt = (lo, hi) => seq.length > 0 ? seq.shift() : real(lo, hi);
+	try {
+		await room.run();
+	} finally {
+		require("crypto").randomInt = real;
+	}
+
+	let deal = room.log.find(e => e.kind === "deal");
+	assert.deepStrictEqual([deal.author, deal.hands, deal.envelope], ["Opus", {Opus: ["heron"], Sonnet: ["heron"], Haiku: ["FAKE"]}, 1]);
+	let said = (start) => results.find(r => r.startsWith(start)) || assert.fail(`${start}\n---\n${results.join("\n")}`);
+	assert(said("Opus: You dealt \"secret words\": one card each to Opus, Sonnet and Haiku.").includes("Your own: heron."));
+
+	// Each of the others is shown their own card, in the notice everyone gets, and no one else's.
+
+	let view = (name) => room.build_view(room.get_participant(name)).messages.filter(m => m.role === "user").flatMap(m => m.content).filter(b => b.type === "text").map(b => b.text).join("\n");
+	let first_sonnet = backend.calls.find(c => c.name === "Sonnet").req.messages.flatMap(m => m.content).map(b => b.text || "").join("\n");
+	assert(first_sonnet.includes("<notice>Opus dealt \"secret words\": one card each to Opus, Sonnet and Haiku, from a list only Opus has seen."), first_sonnet);
+	assert(first_sonnet.includes("Your card is: heron. Only you see this, so keep it out of your messages unless the game says otherwise.</notice>"));
+	assert(!first_sonnet.includes("FAKE"), "Sonnet isn't shown Haiku's card");
+	let first_haiku = backend.calls.find(c => c.name === "Haiku").req.messages.flatMap(m => m.content).map(b => b.text || "").join("\n");
+	assert(first_haiku.includes("Your card is: FAKE.") && !first_haiku.includes("heron"), "nor Haiku anyone else's, or the list");
+	assert(first_haiku.includes("<notice>Opus started round 1: \"who is the fake\", for Opus, Sonnet and Haiku."));
+
+	// Status: who has filed and who hasn't, and what's closed, without contents.
+
+	let status = said("Sonnet: Turns:");
+	assert(status.includes("Round 1 (\"who is the fake\") is open: filed, Sonnet; still to file, Opus and Haiku.\nClosed envelopes: #1 (Opus, \"deal: secret words\", a deal)."), status);
+	assert(!status.includes("heron") && !status.includes("vote"));
+
+	// Haiku sat out, so the round was revealed without it; then the deal was opened for all.
+
+	assert(said("Opus: You filed envelope #3").endsWith("Everyone still expected has filed, so round 1 can be revealed."));
+	let end = view("Sonnet");
+	assert(end.includes("<notice>Opus revealed round 1 (\"who is the fake\"): Opus's envelope #3 (\"vote\"): Sonnet; and Sonnet's envelope #2 (\"vote\"): Haiku. Not in it: Haiku didn't file (left or sitting out)</notice>"), end);
+	assert(end.includes("<notice>Opus opened envelope #1 (\"deal: secret words\"): Opus: heron; Sonnet: heron; Haiku: FAKE</notice>"));
+
+	// The host's CLI and Markdown don't show the cards until the deal is opened; the JSONL does.
+
+	let md = fs.readFileSync(files.md_path, "utf8");
+	assert(md.includes("Opus dealt \"secret words\", one card each to Opus, Sonnet and Haiku, from 3 (envelope #1)."));
+	assert(md.indexOf("FAKE") > md.indexOf("Opus revealed round 1"), "the host can play too");
+	let logged = fs.readFileSync(files.jsonl_path, "utf8").trim().split("\n").map(JSON.parse).find(e => e.kind === "deal");
+	assert.deepStrictEqual(logged.hands.Haiku, ["FAKE"]);
+	assert(room.status_for(null, true).content.includes("Zooms") && !room.status_for(null, true).content.includes("Round 1"), "nothing left open");
+});
+
+test("the pinned note: pin.md in the shared folder is shown to everyone as the room opens", async () => {
+	let root = temp_dir();
+	let shared = new_storage(root, "shared");
+	shared.write("PIN.md", "Seal the mapping before rolling.\n\nFake Artist is half played: see fake_artist.svg.\n", "Fable (Claude Fable 5.2, claude-fable-5-2)");
+	let backend = fake_backend((name, req, n) => speak(`${name} ${n}`));
+	let cfg = make_cfg({storage_dir: root, max_turns: 2, farewell_round: false, first_speaker: "Opus"});
+	let room = new_room(cfg, backend, {template: "x {{storage_note}}", random: () => 0});
+	await room.run();
+	let first = last_user_text(backend.calls[0].req);
+	assert(first.startsWith("<notice>The room is open. Here: Opus, Sonnet, Haiku, and Host (the host).</notice>\n\n<notice>The pinned note, PIN.md in the shared folder, as it was when the room opened (any of you can change or delete it):\n\nSeal the mapping before rolling.\n\nFake Artist is half played: see fake_artist.svg.</notice>"), first);
+	assert(backend.calls[0].req.system.includes("If the shared folder has a file called pin.md, the room shows it to everyone as each session opens"));
+	assert(last_user_text(backend.calls[1].req).includes("Seal the mapping before rolling."), "everyone gets it");
+
+	shared.write("pin.md", "x".repeat(3000), "Fable", {overwrite: true});
+	let long = new_room(make_cfg({storage_dir: root}), backend, {template: "x", random: () => 0});
+	long.open();
+	let notice = long.log[1].text;
+	assert(notice.endsWith(`${"x".repeat(2000)}\n[The note goes on: this is the first 2000 of its 3000 characters. The rest is in the file.]`), notice.slice(-200));
+
+	for (let content of [null, "  \n"]) {
+		let dir = temp_dir();
+		if (content) {
+			new_storage(dir, "shared").write("pin.md", content, "Fable");
+		}
+		let none = new_room(make_cfg({storage_dir: dir}), backend, {template: "x", random: () => 0});
+		none.open();
+		assert.deepStrictEqual(none.log.map(e => e.kind), ["notice"], "no note, or an empty one: nothing shown");
+	}
+	let off = new_room(make_cfg(), backend, {template: "x", random: () => 0});
+	off.open();
+	assert.strictEqual(off.log.length, 1, "and none without folders");
+});
+
+// ------------------------------------------------------------------------------------------------
 // Images the host shares.
 
 const sharp = require("sharp");
@@ -1456,7 +1679,7 @@ test("strict tools: required fields only, schemas within the API's strict-mode r
 		let all = TOOLS.concat([require("../src/room").CALL_HOST_TOOL], UTILITY_TOOLS, [require("../src/zoom").make_zoom_tool(10)], make_file_tools(has_shared),
 			[require("../src/render").make_render_tool(has_shared, 10, 5)], require("../src/library").LIBRARY_TOOLS);
 		let strict = all.filter(t => t.strict);
-		assert.deepStrictEqual(strict.map(t => t.name), ["note_to_host", "shuffle", "calculate", "create_envelope", "open_envelope", "peek_envelope", "zoom_image", "read_file", "search_files", "write_file", "append_file", "edit_file", "delete_file", "rename_file", "render_svg", "open_library_item", "reveal_library_item"]);
+		assert.deepStrictEqual(strict.map(t => t.name), ["note_to_host", "shuffle", "calculate", "create_envelope", "open_envelope", "peek_envelope", "start_round", "round_action", "deal", "zoom_image", "read_file", "search_files", "write_file", "append_file", "edit_file", "delete_file", "rename_file", "render_svg", "open_library_item", "reveal_library_item"]);
 		for (let t of all) {
 			assert.strictEqual(Boolean(t.strict), (t.input_schema.required || []).length > 0, `${t.name}: strict exactly when something is required`);
 		}
@@ -1830,6 +2053,25 @@ test("a turn can use file tools, then speak; others see only the message", async
 
 	let opus_next = opus_calls[2].req.messages.map(m => m.role);
 	assert.deepStrictEqual(opus_next, ["user", "assistant", "user", "assistant", "user"], "both steps replayed in Opus's history");
+});
+
+test("text always lands: beside a tool call, before a pass in a later step, or with a pass in the same reply", async () => {
+	let root = temp_dir();
+	let backend = fake_backend((name, req, n) => {
+		if (name === "Opus" && n === 0) return {content: [{type: "text", text: "Saving this first.", citations: null}, tool("write_file", {filename: "a.txt", content: "x"})], stop_reason: "tool_use", usage: usage()};
+		if (name === "Opus" && n === 1) return pass();
+		if (name === "Sonnet" && n === 0) return {content: [{type: "text", text: "A word, then I pass.", citations: null}, tool("pass", {})], stop_reason: "tool_use", usage: usage()};
+		if (name === "Haiku" && n === 0) return {content: [tool("room_status", {}), {type: "text", text: "Text after the tool call.", citations: null}], stop_reason: "tool_use", usage: usage()};
+		if (name === "Haiku" && n === 1) return pass();
+		return pass();
+	});
+	let room = new_room(make_cfg({storage_dir: root, max_turns: 3, farewell_round: false, first_speaker: "Opus"}), backend, {template: "x", random: () => 0});
+	await room.run();
+	assert.deepStrictEqual(turns(room).map(t => [t.author, t.action, t.text]), [["Opus", "speak", "Saving this first."], ["Sonnet", "speak", "A word, then I pass."], ["Haiku", "speak", "Text after the tool call."]]);
+	let opus = JSON.stringify(room.build_view(room.get_participant("Opus")).messages);
+	assert(opus.includes("<message from=\\\"Sonnet\\\">\\nA word, then I pass.") && opus.includes("<message from=\\\"Haiku\\\">\\nText after the tool call."), "and the others see each of them");
+	assert(opus.includes("Your message was posted."), "which the pass's own result confirms");
+	assert(require("fs").readFileSync(path.join(__dirname, "..", "system", "standard.txt"), "utf8").includes("Any text you write is posted as your message, whichever tools you call in the same reply"));
 });
 
 test("a turn stops after the step limit, and the room carries on", async () => {

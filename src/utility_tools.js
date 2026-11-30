@@ -4,6 +4,11 @@
 // nobody has to take the result on trust), a calculator (private, like thinking), and envelopes
 // (something committed to now, which the room keeps unchanged until it's opened). Anyone can open
 // an envelope, so several can be revealed in one call, unless its creator sealed it.
+//
+// Two things are built on envelopes. A round collects one envelope from each of a list of
+// participants, and opens them together once everyone has filed; until then nobody can open or
+// look inside them. A deal shuffles a list of cards and gives each recipient theirs privately;
+// the whole deal goes into an envelope nobody can look inside, to be opened when the game is over.
 
 const crypto = require("crypto");
 const {calculate, NAMES_HELP} = require("./calc");
@@ -50,6 +55,7 @@ const UTILITY_TOOLS = [
 				label: {type: "string", description: "A short public label, e.g. \"my guess\". Everyone sees this."},
 				content: {type: "string", description: "The secret. The other models don't see this until the envelope is opened (the host's records do include it)."},
 				sealed: {type: "boolean", description: "Optional. If true, only you can open it (everyone still sees what's inside when you do). Default false: anyone can."},
+				round: {type: "integer", description: "Optional. The number of a round (see start_round) to file this envelope in: it then opens with the round, not on its own. Filing again in the same round replaces your earlier envelope, visibly."},
 			},
 			required: ["label", "content"],
 		},
@@ -70,6 +76,44 @@ const UTILITY_TOOLS = [
 			type: "object",
 			properties: {numbers: {type: "array", items: {type: "integer"}, description: "The envelope numbers, e.g. [3] or [3, 5]."}},
 			required: ["numbers"],
+		},
+	},
+	{
+		name: "start_round",
+		description: "Start a round: everyone you list files one envelope in it (create_envelope with this round's number), and the envelopes open together, once all of them are in. Until then nobody can open one or look inside another's, and room_status shows who has filed and who hasn't, but never what. Use it whenever several people answer the same question at once: guesses, votes, bids, answers given before hearing anyone else's. Everyone is told the round has started and who is in it. When all have filed, anyone can reveal it with round_action. Someone who leaves the room or is sitting out isn't waited for.",
+		input_schema: {
+			type: "object",
+			properties: {
+				label: {type: "string", description: "What the round is, e.g. \"round 3 guess\". Everyone sees this."},
+				participants: {type: "array", items: {type: "string"}, description: "Optional. The names of those who are to file, e.g. [\"Opus\", \"Luna\", \"Sol\"]. Default: everyone here who isn't sitting out, you included."},
+			},
+			required: ["label"],
+		},
+	},
+	{
+		name: "round_action",
+		description: "Reveal a round, call it off, or take yourself out of it. \"reveal\" opens every envelope filed in the round, for everyone, and works only once everyone still expected has filed; if not, you're told who hasn't. \"abort\" calls the round off without opening anything: its envelopes stay closed for good, which is the way out if the setup was wrong. \"withdraw\" takes you out of a round you were listed in, if you don't mean to file, so the others aren't kept waiting. Anyone can reveal or abort a round, as anyone can open an envelope.",
+		input_schema: {
+			type: "object",
+			properties: {
+				round: {type: "integer", description: "The round's number, as announced when it started."},
+				action: {type: "string", enum: ["reveal", "abort", "withdraw"], description: "What to do."},
+			},
+			required: ["round", "action"],
+		},
+	},
+	{
+		name: "deal",
+		description: "Deal cards in secret: you list the cards and who gets them, the room shuffles them with real randomness, and each recipient is shown their own card privately. Nobody sees who got what, you included, though you know which cards were in the list, so a game where even that must be secret needs the list to come from somewhere else. For hidden roles, secret words, or hands of cards, with no referee and nobody sitting out. Cards left over stay hidden. The whole deal is put in an envelope that nobody can look inside, which anyone can open with open_envelope when the game is over, to show everyone who had what.",
+		input_schema: {
+			type: "object",
+			properties: {
+				label: {type: "string", description: "What's being dealt, e.g. \"roles for Fake Artist\". Everyone sees this."},
+				items: {type: "array", items: {type: "string"}, description: "The cards, e.g. [\"villager\", \"villager\", \"villager\", \"wolf\"]. At least as many as will be dealt; repeats are fine. Only you see this list."},
+				to: {type: "array", items: {type: "string"}, description: "Who gets cards, by name, e.g. [\"Opus\", \"Luna\", \"Sol\"]. Include yourself if you're playing."},
+				each: {type: "integer", description: "Optional. How many cards each of them gets. Default 1."},
+			},
+			required: ["label", "items", "to"],
 		},
 	},
 ];
@@ -100,26 +144,152 @@ function whole_in_range(value, fallback, min, max, label) {
 
 const ENVELOPE_LIMITS = {count: 200, label: 100, content: 2000};
 const SHUFFLE_LIMITS = {items: 100, item_length: 200};
+const ROUND_LIMITS = {count: 100};
+const DEAL_LIMITS = {each: 20};
 
 function new_envelopes() {
 	return {
 
 		list: [],
+		rounds: [],								// {number, label, starter, participants, withdrawn, state: "open", "revealed" or "aborted"}.
 
-		create: function(author, label, content, sealed = false) {
+		// round: the round to file it in, or null. Filing again replaces the author's earlier
+		// envelope in that round, which stays closed, marked as replaced, and opens with the rest.
+		// deal: true for the record of a deal, written by the room, which may be any length.
+
+		create: function(author, label, content, sealed = false, round = null, deal = false) {
 			if (typeof label !== "string" || !label.trim() || label.length > ENVELOPE_LIMITS.label) {
 				throw new Error(`label must be text, 1 to ${ENVELOPE_LIMITS.label} characters.`);
 			}
-			if (typeof content !== "string" || !content.length || content.length > ENVELOPE_LIMITS.content) {
+			if (typeof content !== "string" || !content.length || (content.length > ENVELOPE_LIMITS.content && !deal)) {
 				let size = typeof content === "string" && content.length ? ` (yours was ${content.length})` : "";
 				throw new Error(`content must be text, 1 to ${ENVELOPE_LIMITS.content} characters${size}.`);
 			}
 			if (this.list.length >= ENVELOPE_LIMITS.count) {
 				throw new Error(`The room can hold at most ${ENVELOPE_LIMITS.count} envelopes in a session.`);
 			}
+			let r = null;
+			if (round !== null) {
+				r = this.open_round(round);
+				if (!r.participants.includes(author)) {
+					throw new Error(`You're not in round ${r.number} ("${r.label}"): it's for ${list_names(r.participants)}.`);
+				}
+				if (sealed === true) {
+					throw new Error("An envelope filed in a round can't be sealed: the round opens them all together.");
+				}
+			}
 			let envelope = {number: this.list.length + 1, author, label: label.trim().replace(/\s+/g, " "), content, sealed: sealed === true, opened: false};
+			if (r) {
+				envelope.round = r.number;
+				let earlier = this.filed(r, author);
+				if (earlier) {
+					earlier.replaced_by = envelope.number;
+					envelope.replaces = earlier.number;
+				}
+				r.withdrawn = r.withdrawn.filter(n => n !== author);		// Filing after all.
+			}
+			if (deal) {
+				envelope.deal = true;
+			}
 			this.list.push(envelope);
 			return envelope;
+		},
+
+		// Rounds. present: the names of everyone in the room now who isn't sitting out, which is
+		// who a round waits for.
+
+		start_round: function(starter, label, participants) {
+			if (typeof label !== "string" || !label.trim() || label.length > ENVELOPE_LIMITS.label) {
+				throw new Error(`label must be text, 1 to ${ENVELOPE_LIMITS.label} characters.`);
+			}
+			if (this.rounds.length >= ROUND_LIMITS.count) {
+				throw new Error(`The room can hold at most ${ROUND_LIMITS.count} rounds in a session.`);
+			}
+			let round = {number: this.rounds.length + 1, label: label.trim().replace(/\s+/g, " "), starter, participants: participants.slice(), withdrawn: [], state: "open"};
+			this.rounds.push(round);
+			return round;
+		},
+
+		get_round: function(number) {
+			if (!Number.isInteger(number)) {
+				throw new Error("round must be a whole number: the round's number, as announced when it started.");
+			}
+			let round = this.rounds.find(r => r.number === number);
+			if (!round) {
+				throw new Error(`There's no round ${number}.`);
+			}
+			return round;
+		},
+
+		open_round: function(number) {
+			let round = this.get_round(number);
+			if (round.state !== "open") {
+				throw new Error(`Round ${round.number} ("${round.label}") ${round.state === "revealed" ? "has already been revealed" : "was aborted"}.`);
+			}
+			return round;
+		},
+
+		// A participant's current envelope in a round (not one they've since replaced), if any.
+
+		filed: function(round, author) {
+			return this.list.find(e => e.round === round.number && e.author === author && !e.replaced_by) || null;
+		},
+
+		// Who has filed, who is still to, and who isn't being waited for: names only, never
+		// what anyone filed.
+
+		round_progress: function(round, present) {
+			let progress = {filed: [], waiting: [], away: [], withdrawn: []};
+			for (let name of round.participants) {
+				if (this.filed(round, name)) {
+					progress.filed.push(name);
+				} else if (round.withdrawn.includes(name)) {
+					progress.withdrawn.push(name);
+				} else if (present.includes(name)) {
+					progress.waiting.push(name);
+				} else {
+					progress.away.push(name);
+				}
+			}
+			return progress;
+		},
+
+		reveal_round: function(number, present) {
+			let round = this.open_round(number);
+			let progress = this.round_progress(round, present);
+			if (progress.waiting.length > 0) {
+				throw new Error(`Round ${round.number} ("${round.label}") can't be revealed yet: still to file, ${list_names(progress.waiting)}.${progress.filed.length > 0 ? ` Filed so far: ${list_names(progress.filed)}.` : ""}`);
+			}
+			if (progress.filed.length === 0) {
+				throw new Error(`Nobody has filed in round ${round.number} ("${round.label}"), so there's nothing to reveal. To call it off, use abort.`);
+			}
+			let envelopes = this.list.filter(e => e.round === round.number);
+			for (let e of envelopes) {
+				e.opened = true;
+			}
+			round.state = "revealed";
+			return {round, progress, envelopes};
+		},
+
+		abort_round: function(number) {
+			let round = this.open_round(number);
+			round.state = "aborted";
+			return {round, envelopes: this.list.filter(e => e.round === round.number)};
+		},
+
+		withdraw: function(number, name) {
+			let round = this.open_round(number);
+			if (!round.participants.includes(name)) {
+				throw new Error(`You're not in round ${round.number} ("${round.label}"), so there's nothing to withdraw from.`);
+			}
+			if (this.filed(round, name)) {
+				throw new Error(`You've already filed in round ${round.number} ("${round.label}"), and what's filed stays filed. To change it, file again: the new envelope replaces the old one, visibly.`);
+			}
+			if (round.withdrawn.includes(name)) {
+				throw new Error(`You've already withdrawn from round ${round.number} ("${round.label}").`);
+			}
+			round.withdrawn.push(name);
+			return round;
 		},
 
 		open: function(opener, number) {
@@ -136,6 +306,12 @@ function new_envelopes() {
 			if (envelope.opened) {
 				throw new Error(`Envelope #${number} is already open.`);
 			}
+			if (envelope.round) {
+				let round = this.get_round(envelope.round);
+				throw new Error(round.state === "aborted"
+					? `Envelope #${number} was filed in round ${round.number} ("${round.label}"), which was aborted, so it stays closed.`
+					: `Envelope #${number} was filed in round ${round.number} ("${round.label}"), so it opens with the round: round_action, with "reveal".`);
+			}
 			envelope.opened = true;
 			return envelope;
 		},
@@ -151,6 +327,12 @@ function new_envelopes() {
 			if (envelope.sealed && envelope.author !== peeker) {
 				throw new Error(`Envelope #${number} is sealed: only ${envelope.author} can look inside.`);
 			}
+			if (envelope.deal && !envelope.opened) {
+				throw new Error(`Envelope #${number} holds a deal, so nobody can look inside it: it can only be opened, for everyone.`);
+			}
+			if (envelope.round && !envelope.opened && envelope.author !== peeker) {
+				throw new Error(`Envelope #${number} was filed in a round, so only ${envelope.author} can look inside until the round is revealed.`);
+			}
 			return envelope;
 		},
 
@@ -162,6 +344,68 @@ function new_envelopes() {
 			return this.unopened(author).filter(e => e.sealed);
 		},
 	};
+}
+
+// "Opus", "Opus and Luna", "Opus, Luna and Sol".
+
+function list_names(names) {
+	return names.length < 2 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
+}
+
+// The names a model listed, as the room spells them. roster: the names of everyone in the room.
+
+function check_names(listed, roster, what) {
+	if (!Array.isArray(listed) || listed.length === 0 || listed.some(n => typeof n !== "string")) {
+		throw new Error(`${what} must be a list of names, e.g. ["${roster.slice(0, 2).join("\", \"")}"].`);
+	}
+	let names = [];
+	for (let given of listed) {
+		let name = roster.find(n => n.toLowerCase() === given.trim().replace(/^@/, "").toLowerCase());
+		if (!name) {
+			throw new Error(`There's nobody called ${given.trim().slice(0, 40)} here. In the room: ${list_names(roster)}.`);
+		}
+		if (names.includes(name)) {
+			throw new Error(`${name} is listed twice in ${what}.`);
+		}
+		names.push(name);
+	}
+	return names;
+}
+
+// What a round is waiting for, for notices: " Still to file: Opus and Luna." or
+// " Everyone has filed, so round 2 can be revealed."
+
+function round_waiting(envelopes, round, present) {
+	let progress = envelopes.round_progress(round, present);
+	if (progress.waiting.length > 0) {
+		return ` Still to file: ${list_names(progress.waiting)}.`;
+	}
+	return progress.filed.length > 0 ? ` Everyone ${progress.filed.length === round.participants.length ? "" : "still expected "}has filed, so round ${round.number} can be revealed.` : "";
+}
+
+// The room's closed envelopes and open rounds, for room_status: labels and names, never contents.
+
+function envelope_status(envelopes, present) {
+	let lines = [];
+	for (let round of envelopes.rounds.filter(r => r.state === "open")) {
+		let p = envelopes.round_progress(round, present);
+		let parts = [`filed, ${p.filed.length > 0 ? list_names(p.filed) : "nobody yet"}`];
+		if (p.waiting.length > 0) {
+			parts.push(`still to file, ${list_names(p.waiting)}`);
+		}
+		if (p.withdrawn.length > 0) {
+			parts.push(`withdrawn, ${list_names(p.withdrawn)}`);
+		}
+		if (p.away.length > 0) {
+			parts.push(`not waited for (left or sitting out), ${list_names(p.away)}`);
+		}
+		lines.push(`Round ${round.number} ("${round.label}") is open: ${parts.join("; ")}.`);
+	}
+	let closed = envelopes.unopened().filter(e => !e.round);
+	if (closed.length > 0) {
+		lines.push(`Closed envelopes: ${closed.map(e => `#${e.number} (${e.author}, "${e.label}"${e.sealed ? ", sealed" : ""}${e.deal ? ", a deal" : ""})`).join(", ")}.`);
+	}
+	return lines;
 }
 
 // opener: who's opening it, if anyone; another model's envelope is named as theirs.
@@ -201,8 +445,120 @@ function peek_envelopes(envelopes, actor_name, numbers) {
 	};
 }
 
+// round_action: reveal, abort or withdraw. Throws with a message meant for the model.
+
+function round_action(envelopes, actor_name, input, present) {
+
+	if (input.action === "reveal") {
+		let {round, progress, envelopes: opened} = envelopes.reveal_round(input.round, present);
+		let lines = [];
+		for (let name of round.participants) {
+			let e = opened.find(e => e.author === name && !e.replaced_by);
+			if (!e) {
+				continue;
+			}
+			lines.push(`${name}'s envelope #${e.number} ("${e.label}"): ${e.content}`);
+			for (let earlier of opened.filter(o => o.author === name && o.replaced_by).reverse()) {
+				lines.push(`${name}'s earlier envelope #${earlier.number} ("${earlier.label}"), replaced by #${earlier.replaced_by}: ${earlier.content}`);
+			}
+		}
+		let missing = [];
+		if (progress.withdrawn.length > 0) {
+			missing.push(`${list_names(progress.withdrawn)} withdrew`);
+		}
+		if (progress.away.length > 0) {
+			missing.push(`${list_names(progress.away)} didn't file (left or sitting out)`);
+		}
+		let shown = `${lines.join("; and ")}${missing.length > 0 ? `. Not in it: ${missing.join("; ")}` : ""}`;
+		return {
+			content: `You revealed round ${round.number} ("${round.label}"). Everyone can see this: ${shown}`,
+			is_error: false,
+			summary: `revealed round ${round.number} ("${round.label}"): ${shown}`,
+			announce: `${actor_name} revealed round ${round.number} ("${round.label}"): ${shown}`,
+		};
+	}
+
+	if (input.action === "abort") {
+		let {round, envelopes: kept} = envelopes.abort_round(input.round);
+		let closed = kept.length === 0 ? "Nothing had been filed." : `The ${kept.length === 1 ? "one envelope" : `${kept.length} envelopes`} filed in it stay${kept.length === 1 ? "s" : ""} closed for good.`;
+		return {
+			content: `You aborted round ${round.number} ("${round.label}"). ${closed} Everyone has been told.`,
+			is_error: false,
+			summary: `aborted round ${round.number} ("${round.label}")`,
+			announce: `${actor_name} aborted round ${round.number} ("${round.label}"), without revealing it. ${closed}`,
+		};
+	}
+
+	if (input.action === "withdraw") {
+		let round = envelopes.withdraw(input.round, actor_name);
+		let waiting = round_waiting(envelopes, round, present);
+		return {
+			content: `You withdrew from round ${round.number} ("${round.label}"), so nobody is waiting for you. (If you change your mind, file an envelope in it after all.)${waiting}`,
+			is_error: false,
+			summary: `withdrew from round ${round.number} ("${round.label}")`,
+			announce: `${actor_name} withdrew from round ${round.number} ("${round.label}"), and won't file.${waiting}`,
+		};
+	}
+
+	throw new Error("action must be \"reveal\", \"abort\" or \"withdraw\".");
+}
+
+// deal: shuffles the cards and hands them out. Throws with a message meant for the model.
+
+function deal(envelopes, actor_name, input, roster, random_int) {
+
+	if (typeof input.label !== "string" || !input.label.trim() || input.label.length > ENVELOPE_LIMITS.label - 6) {
+		throw new Error(`label must be text, 1 to ${ENVELOPE_LIMITS.label - 6} characters.`);
+	}
+	let label = input.label.trim().replace(/\s+/g, " ");
+	let items = input.items;
+	if (!Array.isArray(items) || items.length < 1 || items.length > SHUFFLE_LIMITS.items) {
+		throw new Error(`items must be a list of 1 to ${SHUFFLE_LIMITS.items} cards.`);
+	}
+	if (items.some(x => typeof x !== "string" || !x.trim() || x.length > SHUFFLE_LIMITS.item_length)) {
+		throw new Error(`each card must be text, 1 to ${SHUFFLE_LIMITS.item_length} characters.`);
+	}
+	items = items.map(x => x.trim().replace(/\s+/g, " "));
+	let to = check_names(input.to, roster, "to");
+	let each = whole_in_range(input.each, 1, 1, DEAL_LIMITS.each, "each");
+	if (items.length < to.length * each) {
+		throw new Error(`${to.length * each} cards are needed (${each} each for ${list_names(to)}), but items lists only ${items.length}.`);
+	}
+
+	let deck = items.slice();
+	for (let i = deck.length - 1; i > 0; i--) {				// Fisher-Yates.
+		let j = random_int(0, i + 1);
+		[deck[i], deck[j]] = [deck[j], deck[i]];
+	}
+	let hands = {};
+	to.forEach((name, i) => {
+		hands[name] = deck.slice(i * each, (i + 1) * each);
+	});
+	let undealt = deck.slice(to.length * each);
+
+	let record = to.map(name => `${name}: ${hands[name].join(", ")}`).join("; ") + (undealt.length > 0 ? `; not dealt: ${undealt.join(", ")}` : "");
+	let e = envelopes.create(actor_name, `deal: ${label}`, record, false, null, true);
+
+	let cards = each === 1 ? "one card" : `${each} cards`;
+	let left = undealt.length === 0 ? "" : ` ${undealt.length === 1 ? "One card wasn't" : `${undealt.length} cards weren't`} dealt, and stay${undealt.length === 1 ? "s" : ""} hidden.`;
+	let record_note = `The whole deal is in envelope #${e.number}, which nobody can look inside; anyone can open it, for everyone, when it's time to show who had what.`;
+	let own = hands[actor_name] ? ` Your own: ${hands[actor_name].join(", ")}.` : "";
+	return {
+		content: `You dealt "${label}": ${cards} each to ${list_names(to)}. The room shuffled your list, so nobody, you included, has seen who got what; each of them has been shown their own, privately.${own}${left} ${record_note}`,
+		is_error: false,
+		summary: `dealt "${label}", ${cards} each to ${list_names(to)}, from ${items.length} (envelope #${e.number})`,		// No cards here: the host may be playing too.
+		announce: "",										// The entry below tells everyone, each in their own way.
+		entry: {kind: "deal", label, to, each, hands, undealt, envelope: e.number,
+			text: `${actor_name} dealt "${label}": ${cards} each to ${list_names(to)}, from a list only ${actor_name} has seen. The room shuffled it, so nobody, ${actor_name} included, knows who got what.${left} ${record_note}`},
+	};
+}
+
 // Returns {content, is_error, summary, announce}. announce is a notice for the other models.
-// opts: {envelopes, random_int}. A function in place of opts is taken as random_int.
+// A deal also returns entry: a log entry for the room to add, which shows each recipient their
+// own cards.
+// opts: {envelopes, random_int, roster, present}. roster is the names of everyone in the room,
+// and present those of them who aren't sitting out, the two things rounds and deals need to
+// know about it. A function in place of opts is taken as random_int.
 
 function run_utility_tool(tool_use, actor_name, opts = {}) {
 
@@ -211,11 +567,43 @@ function run_utility_tool(tool_use, actor_name, opts = {}) {
 	}
 	let random_int = opts.random_int || crypto.randomInt;
 	let input = (tool_use.input && typeof tool_use.input === "object") ? tool_use.input : {};
+	let roster = opts.roster || [actor_name];
+	let present = opts.present || roster;
 
 	try {
-		if (["create_envelope", "open_envelope", "peek_envelope"].includes(tool_use.name)) {
+		if (["create_envelope", "open_envelope", "peek_envelope", "start_round", "round_action", "deal"].includes(tool_use.name)) {
 			if (!opts.envelopes) {
 				throw new Error("There are no envelopes in this room.");
+			}
+			if (tool_use.name === "start_round") {
+				let names = input.participants === undefined || input.participants === null ? present.slice() : check_names(input.participants, roster, "participants");
+				let round = opts.envelopes.start_round(actor_name, input.label, names);
+				let who = list_names(round.participants);
+				let how = `each files one envelope in it (create_envelope with round ${round.number}), and nobody can open one, or look inside another's, until everyone has filed and someone reveals the round (round_action). room_status shows who has filed`;
+				return {
+					content: `You started round ${round.number} ("${round.label}"), for ${who}. Everyone has been told: ${how}.${round.participants.includes(actor_name) ? " You're in it, so file yours too." : ""}`,
+					is_error: false,
+					summary: `started round ${round.number} ("${round.label}") for ${who}`,
+					announce: `${actor_name} started round ${round.number}: "${round.label}", for ${who}. Those in it: ${how}.`,
+				};
+			}
+			if (tool_use.name === "round_action") {
+				return round_action(opts.envelopes, actor_name, input, present);
+			}
+			if (tool_use.name === "deal") {
+				return deal(opts.envelopes, actor_name, input, roster, random_int);
+			}
+			if (tool_use.name === "create_envelope" && input.round !== undefined && input.round !== null) {
+				let e = opts.envelopes.create(actor_name, input.label, input.content, input.sealed === true, input.round);
+				let round = opts.envelopes.get_round(e.round);
+				let replaced = e.replaces ? ` It replaces your envelope #${e.replaces}, which stays closed until the round is revealed; then both are shown, the earlier one marked as replaced.` : "";
+				let waiting = round_waiting(opts.envelopes, round, present);
+				return {
+					content: `You filed envelope #${e.number} ("${e.label}") in round ${round.number} ("${round.label}"). Everyone has been told you've filed, but not what, so keep the contents out of your message to the room.${replaced} It opens with the round.${waiting}`,
+					is_error: false,
+					summary: `filed envelope #${e.number} ("${e.label}") in round ${round.number}${e.replaces ? `, replacing #${e.replaces}` : ""}`,
+					announce: `${actor_name} filed envelope #${e.number} in round ${round.number} ("${round.label}"): "${e.label}".${e.replaces ? ` It replaces ${actor_name}'s envelope #${e.replaces}; both will be shown when the round is revealed.` : ""}${waiting}`,
+				};
 			}
 			if (tool_use.name === "create_envelope") {
 				let e = opts.envelopes.create(actor_name, input.label, input.content, input.sealed === true);
@@ -320,4 +708,4 @@ function run_utility_tool(tool_use, actor_name, opts = {}) {
 	return {content: `Unknown tool: ${tool_use.name}`, is_error: true, summary: "unknown tool", announce: ""};
 }
 
-module.exports = {UTILITY_TOOLS, UTILITY_TOOL_NAMES, run_utility_tool, new_envelopes, describe_opened, ENVELOPE_LIMITS, SHUFFLE_LIMITS};
+module.exports = {UTILITY_TOOLS, UTILITY_TOOL_NAMES, run_utility_tool, new_envelopes, describe_opened, envelope_status, ENVELOPE_LIMITS, SHUFFLE_LIMITS};

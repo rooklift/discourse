@@ -17,7 +17,7 @@ const leak_check = require("./leak_check");
 const {PROVIDERS} = require("./config");
 const {build_system_prompt, clock_time} = require("./prompt");
 const {new_storage, make_file_tools, FILE_TOOL_NAMES, run_file_tool, LIMITS} = require("./storage");
-const {UTILITY_TOOLS, UTILITY_TOOL_NAMES, run_utility_tool, new_envelopes, describe_opened} = require("./utility_tools");
+const {UTILITY_TOOLS, UTILITY_TOOL_NAMES, run_utility_tool, new_envelopes, describe_opened, envelope_status} = require("./utility_tools");
 const {make_render_tool, render_svg, PREVIEW_LONG_EDGE} = require("./render");
 const {make_zoom_tool, check_region, describe_region, zoom} = require("./zoom");
 const {load_library, find_item, catalogue, prepare_item, LIBRARY_TOOLS, LIBRARY_TOOL_NAMES} = require("./library");
@@ -97,6 +97,8 @@ const MAX_PREVIEWS = 5;						// Private previews of a drawing, per model per ses
 const MAX_ZOOMS = 10;						// Closer looks at an image per session, between the models; resent like any image.
 const MAX_LIBRARY_OPENS = 10;				// Library items the models can open per session, between them; likewise resent.
 const LEAK_CHECK_ATTEMPTS = 2;				// Tries at checking a turn's text, before the turn is rejected.
+const PIN_FILE = "pin.md";					// A shared file by this name is shown to everyone when the room opens,
+const MAX_PIN = 2000;						// up to this many characters.
 
 // ------------------------------------------------------------------------------------------------
 
@@ -324,6 +326,12 @@ const room_prototype = {
 		return this.participants.filter(p => p.present);
 	},
 
+	// The names of those a round waits for: here, and not sitting out.
+
+	not_sitting_out: function() {
+		return this.present_models().filter(p => !p.sitting_out).map(p => p.name);
+	},
+
 	// --------------------------------------------------------------------------------------------
 	// Main loop.
 
@@ -364,6 +372,7 @@ const room_prototype = {
 	open: function() {
 		let names = this.participants.map(p => p.name);
 		this.notice(`The room is open. Here: ${names.join(", ")}, and ${this.cfg.host_name} (the host).`);
+		this.show_pin();
 		for (let problem of this.library_problems) {
 			this.warn(`Library: ${problem}`);
 		}
@@ -378,6 +387,31 @@ const room_prototype = {
 			this.awaiting_start = true;			// Nobody speaks until the host does (or lets them start).
 		}
 		this.emit_state();
+	},
+
+	// The pinned note: if the shared folder has a pin.md, everyone is shown it as the room opens,
+	// so a lesson or a game in progress reaches the whole room, not just whoever wrote it down.
+
+	show_pin: function() {
+		if (!this.shared_storage) {
+			return;
+		}
+		let file;
+		try {
+			if (!this.shared_storage.exists(PIN_FILE)) {
+				return;
+			}
+			file = this.shared_storage.read(PIN_FILE);
+		} catch (error) {
+			this.warn(`The pinned note (${PIN_FILE} in the shared folder) couldn't be read: ${String(error?.message || error)}`);
+			return;
+		}
+		let text = file.text.trim();
+		if (!text) {
+			return;
+		}
+		let cut = text.length > MAX_PIN ? `\n[The note goes on: this is the first ${MAX_PIN} of its ${text.length} characters. The rest is in the file.]` : "";
+		this.notice(`The pinned note, ${file.name} in the shared folder, as it was when the room opened (any of you can change or delete it):\n\n${text.slice(0, MAX_PIN).trimEnd()}${cut}`);
 	},
 
 	wait: function() {
@@ -601,6 +635,15 @@ const room_prototype = {
 		}
 		if (entry.kind === "tool_op" && entry.announce && entry.author !== me.name) {
 			return `<notice>${entry.announce}</notice>`;
+		}
+		if (entry.kind === "deal" && entry.author !== me.name) {
+
+			// A deal: everyone is told it happened, and each recipient is shown their own cards.
+			// (The dealer has all this, and their own cards, in the tool's result.)
+
+			let hand = Object.hasOwn(entry.hands, me.name) ? entry.hands[me.name] : null;
+			let yours = hand ? ` Your ${hand.length === 1 ? "card is" : "cards are"}: ${hand.join(", ")}. Only you see this, so keep ${hand.length === 1 ? "it" : "them"} out of your messages unless the game says otherwise.` : "";
+			return `<notice>${entry.text}${yours}</notice>`;
 		}
 		return "";								// Errors, warnings and private tool use stay invisible to the models.
 	},
@@ -1033,7 +1076,7 @@ const room_prototype = {
 				let r;
 				try {
 					r = UTILITY_TOOL_NAMES.includes(t.name)
-						? run_utility_tool(t, p.name, {envelopes: this.envelopes})
+						? run_utility_tool(t, p.name, {envelopes: this.envelopes, roster: this.present_models().map(m => m.name), present: this.not_sitting_out()})
 						: run_file_tool({private: p.storage, shared: this.shared_storage}, t, actor);
 				} catch (error) {						// These shouldn't throw, but a tool call must never end the session.
 					r = {content: "Error: the tool failed unexpectedly.", is_error: true, summary: `tool ${t.name} failed unexpectedly`};
@@ -1046,6 +1089,9 @@ const room_prototype = {
 				// "announce" (dice rolls, changes to shared files) is shown to the other models.
 
 				this.append({kind: "tool_op", author: p.name, tool: t.name, summary: r.summary, is_error: r.is_error, announce: r.announce || ""});
+				if (r.entry) {							// A deal: each recipient sees their own cards.
+					this.append(Object.assign({author: p.name}, r.entry));
+				}
 			} else {
 				step.tool_results.push({tool_use_id: t.id, content: `Unknown tool: ${t.name}`, is_error: true});
 			}
@@ -1381,6 +1427,7 @@ const room_prototype = {
 			}
 		}
 		lines.push(`Zooms (zoom_image): ${MAX_ZOOMS - this.zoom_count} of ${MAX_ZOOMS} left this session.`);
+		lines.push(...envelope_status(this.envelopes, this.not_sitting_out()));
 		if (this.library) {
 			lines.push(`Library: ${this.library_opens_left()} of ${MAX_LIBRARY_OPENS} openings left this session.`);
 		}
