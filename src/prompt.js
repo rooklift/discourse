@@ -54,7 +54,7 @@ function library_note(cfg, library) {
 	}
 	return `The library:
 
-${cfg.host_name} keeps a small library of things from outside the room, which none of you wrote: ${library.count} item${library.count === 1 ? "" : "s"} at the moment. list_library shows the catalogue, with a line about each item (only you see it). open_library_item shows an item to everyone: the others see it after your message, and if it's a text, you get it straight away. It can show an item unlabelled, without its name or description, until someone calls reveal_library_item. The room can open ${library.max_opens} items a session between you. Use it whenever you like, or not at all.`;
+${cfg.host_name} keeps a small library of things from outside the room, which none of you wrote: ${library.count} item${library.count === 1 ? "" : "s"} at the moment. list_library shows the catalogue, with a line about each item, and whether it has been opened in an earlier session (only you see it). open_library_item shows an item to everyone: the others see it after your message, and if it's a text, you get it straight away. It can show an item unlabelled, without its name or description, until someone calls reveal_library_item. The room can open ${library.max_opens} items a session between you. Use it whenever you like, or not at all.`;
 }
 
 // "Friday, October 16, 2026, at 2:31 PM BST", in the host's local time.

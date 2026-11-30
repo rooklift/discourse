@@ -25,7 +25,7 @@ const MAX_DESCRIPTION = 300;
 const LIBRARY_TOOLS = [
 	{
 		name: "list_library",
-		description: "Show the library's catalogue: everything in it, with a line about each item and how long it is. Only you see the catalogue; looking costs nothing and commits you to nothing.",
+		description: "Show the library's catalogue: everything in it, with a line about each item, how long it is, and whether it has been opened before, this session or in earlier ones. Only you see the catalogue; looking costs nothing and commits you to nothing.",
 		input_schema: {type: "object", properties: {}},
 	},
 	{
@@ -148,15 +148,71 @@ function find_item(library, filename) {
 	return library.items.find(it => it.name.toLowerCase() === lower) || null;
 }
 
-// The catalogue a model sees. opened: Map of lowercase name -> who opened it.
+// The catalogue a model sees. opened: Map of lowercase name -> who opened it, this session.
+// history: Map of lowercase name -> {count, last}, from opening_history, or null if unknown.
 
-function catalogue(library, opened) {
+function catalogue(library, opened, history = null) {
 	let lines = library.items.map(it => {
 		let size = it.kind === "image" ? "image" : `text, about ${words(it.text)}`;
 		let who = opened.get(it.name.toLowerCase());
-		return `- ${it.name} (${size}${who ? `; opened by ${who} this session` : ""}): ${it.description}`;
+		let past = history ? history.get(it.name.toLowerCase()) : null;
+		let before = !past ? "" : (past.count === 1 ? `; opened in 1 earlier session, on ${past.last}` : `; opened in ${past.count} earlier sessions, most recently on ${past.last}`);
+		return `- ${it.name} (${size}${who ? `; opened by ${who} this session` : ""}${before}): ${it.description}`;
 	});
 	return lines.join("\n");
+}
+
+// How often each item has been opened in earlier sessions, and when last, read from the room's
+// own records: every .jsonl transcript in the transcript folder has a "library" entry for each
+// opening the room was actually shown. Nothing else is kept, so the count is as complete as the
+// transcripts are, and covers sessions from before this was counted. Returns a Map of lowercase
+// name -> {count, last ("2026-11-27")}, or null if there's no transcript folder to read.
+
+function opening_history(transcript_dir) {
+	let files;
+	try {
+		files = fs.readdirSync(transcript_dir).filter(f => f.endsWith(".jsonl")).sort();
+	} catch (error) {
+		return null;
+	}
+	let history = new Map();
+	for (let file of files) {
+		let text;
+		try {
+			text = fs.readFileSync(path.join(transcript_dir, file), "utf8");
+		} catch (error) {
+			continue;
+		}
+		let seen = new Set();					// An item counts once a session.
+		let date = "";
+		for (let line of text.split("\n")) {
+			if (!line.includes("\"kind\":\"library\"")) {		// Most lines are long, and aren't these.
+				continue;
+			}
+			let entry;
+			try {
+				entry = JSON.parse(line);
+			} catch (error) {
+				continue;						// A line cut short by a crash.
+			}
+			if (entry?.kind !== "library" || !Array.isArray(entry.items)) {
+				continue;
+			}
+			date = date || (/^\d{4}-\d{2}-\d{2}/.exec(file) || /^\d{4}-\d{2}-\d{2}/.exec(String(entry.time)) || [""])[0];
+			for (let it of entry.items) {
+				if (typeof it?.name === "string") {
+					seen.add(it.name.toLowerCase());
+				}
+			}
+		}
+		for (let name of seen) {
+			let past = history.get(name) || {count: 0, last: ""};
+			past.count++;
+			past.last = date > past.last ? date : past.last;
+			history.set(name, past);
+		}
+	}
+	return history;
 }
 
 function words(text) {
@@ -176,4 +232,4 @@ async function prepare_item(item) {
 	return Object.assign(image, {name: item.name, description: item.description, kind: "image", source: item.name});
 }
 
-module.exports = {load_library, find_item, catalogue, prepare_item, LIBRARY_TOOLS, LIBRARY_TOOL_NAMES, INDEX_FILE, MAX_CHARS};
+module.exports = {load_library, find_item, catalogue, opening_history, prepare_item, LIBRARY_TOOLS, LIBRARY_TOOL_NAMES, INDEX_FILE, MAX_CHARS};

@@ -20,7 +20,7 @@ const {new_storage, make_file_tools, FILE_TOOL_NAMES, run_file_tool, LIMITS} = r
 const {UTILITY_TOOLS, UTILITY_TOOL_NAMES, run_utility_tool, new_envelopes, describe_opened, envelope_status} = require("./utility_tools");
 const {make_render_tool, render_svg, PREVIEW_LONG_EDGE} = require("./render");
 const {make_zoom_tool, check_region, describe_region, zoom} = require("./zoom");
-const {load_library, find_item, catalogue, prepare_item, LIBRARY_TOOLS, LIBRARY_TOOL_NAMES} = require("./library");
+const {load_library, find_item, catalogue, opening_history, prepare_item, LIBRARY_TOOLS, LIBRARY_TOOL_NAMES} = require("./library");
 
 const TOOLS = [
 	{
@@ -131,6 +131,7 @@ function new_room(cfg, backend, opts = {}) {
 		library: library_tools.length > 0 ? library : null,
 		library_problems: library ? library.problems : [],
 		library_opened: new Map(),				// Lowercase item name -> who opened it, this session.
+		library_history: library_tools.length > 0 && cfg.transcript_dir ? opening_history(cfg.transcript_dir) : null,	// Openings in earlier sessions.
 		library_unlabelled: [],					// Items opened without their name: {number, name, description, kind, image, opener, posted, revealed}.
 		image_origins: new Map(),				// Image number -> {origin, posted}: where it came from, for zoom_image.
 		random: opts.random || Math.random,		// Injectable for tests.
@@ -1245,9 +1246,12 @@ const room_prototype = {
 				hidden++;
 			}
 		}
+		let history_note = !this.library_history ? "" : (this.library_history.size > 0
+			? "\n\nItems opened in earlier sessions say so, going by the room's transcripts; the rest never have been."
+			: "\n\nNothing here has been opened in an earlier session, going by the room's transcripts.");
 		let hidden_note = hidden > 0 ? `\n\n${hidden === 1 ? "One item above is" : `${hidden} items above are`} open in the room unlabelled, and ${hidden === 1 ? "isn't" : "aren't"} marked as opened until someone reveals ${hidden === 1 ? "it" : "them"}.` : "";
 		return {
-			content: `The library has ${n} item${n === 1 ? "" : "s"}, collected by ${this.cfg.host_name}:\n\n${catalogue(this.library, opened)}${hidden_note}\n\n${left > 0 ? `${left} more can be opened this session, with open_library_item.` : "The room has opened as many items as it can this session."}`,
+			content: `The library has ${n} item${n === 1 ? "" : "s"}, collected by ${this.cfg.host_name}:\n\n${catalogue(this.library, opened, this.library_history)}${history_note}${hidden_note}\n\n${left > 0 ? `${left} more can be opened this session, with open_library_item.` : "The room has opened as many items as it can this session."}`,
 			is_error: false,
 			summary: "looked at the library catalogue",
 		};

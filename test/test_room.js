@@ -3537,6 +3537,52 @@ test("library, unlabelled: an item from a refused turn is forgotten, and can't b
 	assert(next.content.includes("as unlabelled item 1,"), "the number is free again");
 });
 
+test("library: openings in earlier sessions are counted from the transcripts, and shown in the catalogue", async () => {
+	let {opening_history} = require("../src/library");
+	let dir = await make_library(["parable.txt: A parable.", "lighthouse.jpg: A photograph of a lighthouse.", "other.txt: Another."], {"parable.txt": PARABLE, "lighthouse.jpg": "IMAGE", "other.txt": "Something else."});
+	let past = temp_dir();
+	let line = (o) => JSON.stringify(o) + "\n";
+	let opening = (...names) => line({kind: "library", author: "Opus", time: "2026-01-01T00:00:00.000Z", items: names.map(name => ({kind: "text", name}))});
+	fs.writeFileSync(path.join(past, "2026-11-05_10-00-00.jsonl"), line({kind: "meta"}) + opening("parable.txt") + line({kind: "turn", text: "\"kind\":\"library\" is only talked about here"}));
+	fs.writeFileSync(path.join(past, "2026-11-20_10-00-00.jsonl"), opening("Parable.txt", "lighthouse.jpg") + opening("gone_from_the_shelf.txt") + "{\"kind\":\"library\",\"items\":[{\"name\":\"other.txt");
+	fs.writeFileSync(path.join(past, "2026-11-10_10-00-00.jsonl"), opening("parable.txt") + line({kind: "tool_op", tool: "open_library_item", summary: "tried to open \"other.txt\" from the library, error"}));
+	fs.writeFileSync(path.join(past, "renamed.jsonl"), opening("lighthouse.jpg"));
+	fs.writeFileSync(path.join(past, "2026-11-25_10-00-00.md"), opening("other.txt"));
+
+	let history = opening_history(past);
+	assert.deepStrictEqual([...history].sort(), [["gone_from_the_shelf.txt", {count: 1, last: "2026-11-20"}], ["lighthouse.jpg", {count: 2, last: "2026-11-20"}], ["parable.txt", {count: 3, last: "2026-11-20"}]],
+		"once a session, by name in any case; a line cut short, a failed call, talk about it and other files don't count; a renamed file is dated by its entry");
+	assert.strictEqual(opening_history(path.join(past, "nowhere")), null);
+
+	let backend = fake_backend((name, req, n) => {
+		if (name === "Opus" && n === 0) return file_step(tool("open_library_item", {filename: "other.txt"}));
+		return speak(`${name} ${n}`);
+	});
+	let cfg = make_cfg({library_dir: dir, max_turns: 1, farewell_round: false, first_speaker: "Opus", transcript_dir: past});
+	let room = new_room(cfg, backend, {template: "x {{library_note}}", random: () => 0});
+	require("../src/transcript").attach_transcript(room, cfg);
+	await room.run();
+	assert.strictEqual(room.list_library(room.get_participant("Sonnet")).content, [
+		"The library has 3 items, collected by Host:",
+		"",
+		"- parable.txt (text, about 150 words; opened in 3 earlier sessions, most recently on 2026-11-20): A parable.",
+		"- lighthouse.jpg (image; opened in 2 earlier sessions, most recently on 2026-11-20): A photograph of a lighthouse.",
+		"- other.txt (text, about 2 words; opened by Opus this session): Another.",
+		"",
+		"Items opened in earlier sessions say so, going by the room's transcripts; the rest never have been.",
+		"",
+		"9 more can be opened this session, with open_library_item.",
+	].join("\n"));
+	assert(backend.calls[0].req.system.includes("and whether it has been opened in an earlier session"));
+
+	let next = new_room(make_cfg({library_dir: dir, transcript_dir: past}), backend, {template: "x", random: () => 0});
+	assert(next.list_library().content.includes("- other.txt (text, about 2 words; opened in 1 earlier session, on "), "the session just held is in the next one's count");
+	let fresh = new_room(make_cfg({library_dir: dir, transcript_dir: temp_dir()}), backend, {template: "x", random: () => 0});
+	assert(fresh.list_library().content.includes("\n\nNothing here has been opened in an earlier session, going by the room's transcripts.\n\n"));
+	let unknown = new_room(make_cfg({library_dir: dir}), backend, {template: "x", random: () => 0});
+	assert(!unknown.list_library().content.includes("earlier session"), "with no transcripts to go by, nothing is claimed");
+});
+
 test("library_dir: the default is off if missing; one named in the config is warned about if missing", () => {
 	let dir = temp_dir();
 	let write = (extra) => {
