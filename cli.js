@@ -205,11 +205,20 @@ async function main() {
 			for (let im of entry.images) {
 				print(dim(`[Image ${im.number}, rendered by ${entry.author} from ${im.folder === "shared" ? "shared/" : ""}${im.source}, ${im.width}x${im.height}, about ${im.tokens} tokens]`));
 			}
+		} else if (entry.kind === "zoom") {
+			for (let im of entry.images) {
+				print(dim(`[Image ${im.number}, ${im.source}, asked for by ${entry.author}, ${im.width}x${im.height}, about ${im.tokens} tokens]`));
+			}
+		} else if (entry.kind === "preview") {
+			for (let im of entry.images) {
+				print(dim(`[Private preview for ${entry.author} of ${im.folder === "shared" ? "shared/" : ""}${im.source}, ${im.width}x${im.height}, about ${im.tokens} tokens]`));
+			}
 		} else if (entry.kind === "library") {
 			for (let it of entry.items) {
+				let unlabelled = it.unlabelled ? `, unlabelled (item ${it.unlabelled})` : "";
 				print(dim(it.kind === "image"
-					? `[Image ${it.number}, from the library: ${it.name}, ${it.width}x${it.height}, about ${it.tokens} tokens]`
-					: `[From the library: ${it.name}, about ${it.tokens} tokens]`));
+					? `[Image ${it.number}, from the library: ${it.name}${unlabelled}, ${it.width}x${it.height}, about ${it.tokens} tokens]`
+					: `[From the library: ${it.name}${unlabelled}, about ${it.tokens} tokens]`));
 			}
 		} else if (entry.kind === "tool_op") {
 			print(paint(`(${entry.author} ${entry.summary})`, entry.is_error ? 31 : 2));

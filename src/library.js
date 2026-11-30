@@ -2,7 +2,8 @@
 
 // The library: a read-only folder of things the host has collected from outside the room (texts
 // and images), with an index giving each a one-line description. The models can browse the
-// catalogue privately (list_library) and open an item for everyone (open_library_item).
+// catalogue privately (list_library) and open an item for everyone (open_library_item), with or
+// without its name and description; reveal_library_item gives those to everyone later.
 //
 // index.txt, in the library folder, has one line per item:
 //
@@ -29,11 +30,25 @@ const LIBRARY_TOOLS = [
 	},
 	{
 		name: "open_library_item",
-		description: "Open an item from the library and show it to the room. The others see it after your message. A text is also in this tool's result, so you can read it straight away; an image is shown to everyone after your message, you included. An item stays in everyone's view for the rest of the session, so the room allows only a few openings a session (room_status says how many are left), and an item that's already been opened can't be opened again: it's still there, above.",
+		description: "Open an item from the library and show it to the room. The others see it after your message. A text is also in this tool's result, so you can read it straight away; an image is shown to everyone after your message, you included. An item stays in everyone's view for the rest of the session, so the room allows only a few openings a session (room_status says how many are left), and an item that's already been opened can't be opened again: it's still there, above. Set unlabelled to show it without its name or description, so the others meet it with no idea what it is (to see what they make of a picture before they're told, say): they get it as \"unlabelled item 1\" and so on, and reveal_library_item tells everyone what it is. You'll know what it is, having chosen it, and so may anyone who has read the catalogue.",
 		input_schema: {
 			type: "object",
-			properties: {filename: {type: "string", description: "The item's filename, as the catalogue gives it."}},
+			properties: {
+				filename: {type: "string", description: "The item's filename, as the catalogue gives it."},
+				unlabelled: {type: "boolean", description: "Optional. If true, the others get the item without its name or description, until someone reveals it. Default false."},
+			},
 			required: ["filename"],
+			additionalProperties: false,
+		},
+		strict: true,
+	},
+	{
+		name: "reveal_library_item",
+		description: "Tell everyone what an unlabelled library item is: its name and description. Anyone can do this, whoever opened it; it's usual to wait until everyone who wanted to has had their say about it, or until whoever opened it says it's time.",
+		input_schema: {
+			type: "object",
+			properties: {item: {type: "integer", description: "The unlabelled item's number, as announced when it was opened: 1 for unlabelled item 1."}},
+			required: ["item"],
 			additionalProperties: false,
 		},
 		strict: true,
@@ -157,6 +172,7 @@ async function prepare_item(item) {
 		return {name: item.name, description: item.description, kind: "text", text: item.text, tokens: item.tokens};
 	}
 	let image = await prepare_image(item.full);
+	delete image.path;							// The room has item.full already.
 	return Object.assign(image, {name: item.name, description: item.description, kind: "image", source: item.name});
 }
 

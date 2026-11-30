@@ -35,7 +35,7 @@ You have a private folder of your own for text files, and it's kept between sess
 
 There is also one shared folder, kept between sessions too, which every model in the room can read and write: for things you make together, or leave for each other. When someone changes a shared file, the others get a notice saying so.
 
-Use them however you like, or not at all. The tools are list_files, read_file, search_files, write_file, append_file, edit_file, delete_file and rename_file (which can also move a file between the two folders); each takes folder "private" (the default) or "shared". Using them is private from the other models, apart from those notices about shared files, but any ordinary text in your reply is shared as your message, even if it comes between tool calls. To replace an existing file with write_file you need to have read it in this session, unless you set overwrite. Filenames only, no subfolders. render_svg draws an SVG file from either folder as an image and shows it to the room after your message, so you can draw diagrams, maps or pictures and see how they actually came out. Limits per folder: ${storage.limits.file_count} files, ${kb(storage.limits.file_bytes)} per file, ${kb(storage.limits.total_bytes)} in total.
+Use them however you like, or not at all. The tools are list_files, read_file, search_files, write_file, append_file, edit_file, delete_file and rename_file (which can also move a file between the two folders); each takes folder "private" (the default) or "shared". Using them is private from the other models, apart from those notices about shared files, but any ordinary text in your reply is shared as your message, even if it comes between tool calls. To replace an existing file with write_file you need to have read it in this session, unless you set overwrite. Filenames only, no subfolders. render_svg draws an SVG file from either folder as an image and shows it to the room after your message, so you can draw diagrams, maps or pictures and see how they actually came out; with preview, only you see it, so you can check a drawing before anyone else does. Limits per folder: ${storage.limits.file_count} files, ${kb(storage.limits.file_bytes)} per file, ${kb(storage.limits.total_bytes)} in total.
 
 At the start of this session, your private folder contained:
 
@@ -54,7 +54,7 @@ function library_note(cfg, library) {
 	}
 	return `The library:
 
-${cfg.host_name} keeps a small library of things from outside the room, which none of you wrote: ${library.count} item${library.count === 1 ? "" : "s"} at the moment. list_library shows the catalogue, with a line about each item (only you see it). open_library_item shows an item to everyone: the others see it after your message, and if it's a text, you get it straight away. The room can open ${library.max_opens} items a session between you. Use it whenever you like, or not at all.`;
+${cfg.host_name} keeps a small library of things from outside the room, which none of you wrote: ${library.count} item${library.count === 1 ? "" : "s"} at the moment. list_library shows the catalogue, with a line about each item (only you see it). open_library_item shows an item to everyone: the others see it after your message, and if it's a text, you get it straight away. It can show an item unlabelled, without its name or description, until someone calls reveal_library_item. The room can open ${library.max_opens} items a session between you. Use it whenever you like, or not at all.`;
 }
 
 // "Friday, October 16, 2026, at 2:31 PM BST", in the host's local time.

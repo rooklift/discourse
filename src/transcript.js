@@ -4,7 +4,7 @@
 //   <stamp>.jsonl   Everything, including raw content blocks, usage and costs. One JSON object per line.
 //   <stamp>.md      A readable transcript.
 // plus, if the host shares images or a model renders a drawing, a <stamp>-images folder holding
-// each image as sent.
+// each image as sent (private previews too, named for whoever drew them).
 
 const fs = require("fs");
 const path = require("path");
@@ -45,19 +45,28 @@ function attach_transcript(room, cfg) {
 	// Images are saved as files and referenced by name, so the transcripts stay small.
 
 	let save_images = (entry) => {
-		if (!["host", "render", "library"].includes(entry.kind) || !entry.images || entry.images.length === 0) {
+		if (!["host", "render", "zoom", "preview", "library"].includes(entry.kind) || !entry.images || entry.images.length === 0) {
 			return entry;
 		}
 		fs.mkdirSync(images_dir, {recursive: true});
 		let images = entry.images.map(im => {
-			let file = `image-${im.number}.${im.media_type === "image/png" ? "png" : "jpg"}`;
+
+			// Previews are numbered per model, not among the room's images.
+
+			let stem = entry.kind === "preview" ? `preview-${entry.author}-${im.number}` : `image-${im.number}`;
+			let file = `${stem}.${im.media_type === "image/png" ? "png" : "jpg"}`;
 			fs.writeFileSync(path.join(images_dir, file), Buffer.from(im.data, "base64"));
 			let saved = {number: im.number, file: `${images_rel}/${file}`, source: im.source, media_type: im.media_type, width: im.width, height: im.height, tokens: im.tokens};
+			if (entry.kind === "zoom") {
+				Object.assign(saved, {of: im.of, asked: im.asked, detail: im.detail});
+			}
 			return im.folder ? Object.assign(saved, {folder: im.folder}) : saved;
 		});
 		let out = Object.assign({}, entry, {images});
 		if (entry.items) {						// A library entry lists its images among its items too.
-			out.items = entry.items.map(it => it.kind === "image" ? Object.assign({kind: "image", name: it.name, description: it.description}, images.find(im => im.number === it.number)) : it);
+			out.items = entry.items.map(it => it.kind === "image"
+				? Object.assign({kind: "image", name: it.name, description: it.description}, it.unlabelled ? {unlabelled: it.unlabelled} : {}, images.find(im => im.number === it.number))
+				: it);
 		}
 		return out;
 	};
@@ -120,10 +129,19 @@ function markdown_for(entry, cfg) {
 		return entry.images.map(im => `![Image ${im.number}: ${im.source}${im.folder === "shared" ? " (shared)" : ""}, rendered by ${entry.author}](${encodeURI(im.file)})\n\n`).join("");
 	}
 
+	if (entry.kind === "zoom") {
+		return entry.images.map(im => `![Image ${im.number}: ${im.source}, asked for by ${entry.author}](${encodeURI(im.file)})\n\n`).join("");
+	}
+
+	if (entry.kind === "preview") {
+		return entry.images.map(im => `![Private preview ${im.number} for ${entry.author}: ${im.source}${im.folder === "shared" ? " (shared)" : ""}, seen only by ${entry.author}](${encodeURI(im.file)})\n\n`).join("");
+	}
+
 	if (entry.kind === "library") {
+		let how = (it) => `opened by ${entry.author}${it.unlabelled ? `, unlabelled (item ${it.unlabelled})` : ""}`;
 		return entry.items.map(it => it.kind === "image"
-			? `![Image ${it.number}: ${it.name} (library), opened by ${entry.author}](${encodeURI(it.file)})\n\n`
-			: `<details><summary>Library: ${it.name}, opened by ${entry.author}</summary>\n\n${it.text}\n\n</details>\n\n`).join("");
+			? `![Image ${it.number}: ${it.name} (library), ${how(it)}](${encodeURI(it.file)})\n\n`
+			: `<details><summary>Library: ${it.name}, ${how(it)}</summary>\n\n${it.text}\n\n</details>\n\n`).join("");
 	}
 
 	if (entry.kind === "tool_op") {
