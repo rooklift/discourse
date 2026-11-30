@@ -118,10 +118,19 @@ const UTILITY_TOOLS = [
 	},
 ];
 
-// Tools with required fields use strict mode, so the API guarantees those fields are present.
+// Tools with required fields use strict mode, so the API guarantees those fields are present;
+// except the newer ones named here. Claude's API compiles every strict tool in a request into
+// one grammar, and refuses the lot ("The compiled grammar is too large") when that grows past a
+// size it doesn't publish, well inside its stated limits of 20 strict tools and 24 optional
+// fields: it did so when these three joined in. So strict mode is kept for the tools that had
+// it when that last worked, and the test "strict tools" holds the total below that mark. The
+// room checks every tool's input itself, strict or not, and a model that leaves a field out of
+// one of these gets an error saying which.
+
+const NOT_STRICT = ["start_round", "round_action", "deal"];
 
 for (let t of UTILITY_TOOLS) {
-	if ((t.input_schema.required || []).length > 0) {
+	if ((t.input_schema.required || []).length > 0 && !NOT_STRICT.includes(t.name)) {
 		t.strict = true;
 		t.input_schema.additionalProperties = false;
 	}

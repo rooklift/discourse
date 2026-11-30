@@ -36,10 +36,8 @@ function make_zoom_tool(max_zooms) {
 				bottom: edge("The area's bottom edge, likewise; more than top."),
 			},
 			required: ["image", "left", "top", "right", "bottom"],
-			additionalProperties: false,
 		},
-		strict: true,
-	};
+	};								// Not strict: see NOT_STRICT in utility_tools.js. run_zoom checks every field.
 }
 
 // The area a model asked for, checked. Throws with a message meant for the model.
