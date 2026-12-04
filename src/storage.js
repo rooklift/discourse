@@ -116,7 +116,7 @@ const storage_prototype = {
 		try {
 			st = fs.lstatSync(full);
 		} catch (error) {
-			throw new Error(`No file called ${name}.`);
+			throw Object.assign(new Error(`No file called ${name}.`), {not_found: name});
 		}
 		if (!usable(st)) {
 			throw new Error(`${name} isn't a plain file and can't be used.`);
@@ -742,6 +742,27 @@ const REQUIRED_FIELDS = {
 
 const SHARED_VERBS = {write_file: null, append_file: "added to", edit_file: "edited", delete_file: "deleted"};
 
+// What to tell a model about an error. A file that isn't in the folder the call named may be in
+// the other one: a model that has just read a shared file easily leaves "folder" off the edit
+// that follows, and gets its private folder by default. When that's so, say where the file is.
+
+function error_message(error, storages, folder) {
+	let message = typeof error?.message === "string" ? error.message : "something went wrong.";
+	if (typeof error?.not_found !== "string" || (folder !== "private" && folder !== "shared")) {
+		return message;
+	}
+	let other = folder === "shared" ? "private" : "shared";
+	let name;
+	try {
+		name = storages[other].existing(error.not_found).name;
+	} catch (e) {
+		return message;				// Not there either, or there's no such folder.
+	}
+	return folder === "shared"
+		? `No file called ${error.not_found} in the shared folder, but your private folder has ${name}. To use that one, set folder to "private".`
+		: `No file called ${error.not_found} in your private folder, but the shared folder has ${name}. To use that one, set folder to "shared".`;
+}
+
 // Runs one file tool call.
 //
 //   storages: {private, shared} (shared may be null). A single storage is accepted too.
@@ -901,7 +922,7 @@ function run_file_tool(storages, tool_use, actor) {
 		}
 		}
 	} catch (error) {
-		let message = typeof error?.message === "string" ? error.message : "something went wrong.";
+		let message = error_message(error, storages, folder);
 		let where = (folder === "shared") ? " in the shared folder" : "";
 		return {content: `Error: ${message}`, is_error: true, summary: `tried ${tool_name}${shown ? ` on ${shown}` : ""}${where}, error: ${message}`, folder: typeof folder === "string" ? folder : "private"};
 	}
@@ -911,4 +932,4 @@ function run_file_tool(storages, tool_use, actor) {
 
 const FILE_TOOLS = make_file_tools(false);
 
-module.exports = {new_storage, make_file_tools, make_strict, FILE_TOOLS, FILE_TOOL_NAMES, run_file_tool, LIMITS};
+module.exports = {new_storage, make_file_tools, make_strict, FILE_TOOLS, FILE_TOOL_NAMES, run_file_tool, error_message, LIMITS};

@@ -16,7 +16,7 @@ const pricing = require("./pricing");
 const leak_check = require("./leak_check");
 const {PROVIDERS} = require("./config");
 const {build_system_prompt, clock_time} = require("./prompt");
-const {new_storage, make_file_tools, FILE_TOOL_NAMES, run_file_tool, LIMITS} = require("./storage");
+const {new_storage, make_file_tools, FILE_TOOL_NAMES, run_file_tool, error_message, LIMITS} = require("./storage");
 const {UTILITY_TOOLS, UTILITY_TOOL_NAMES, run_utility_tool, new_envelopes, describe_opened, envelope_status} = require("./utility_tools");
 const {make_render_tool, render_svg, PREVIEW_LONG_EDGE} = require("./render");
 const {make_zoom_tool, check_region, describe_region, zoom} = require("./zoom");
@@ -1134,7 +1134,7 @@ const room_prototype = {
 		try {
 			file = storage.read(input.filename);
 		} catch (error) {
-			return fail(String(error?.message || error));
+			return fail(error_message(error, {private: p.storage, shared: this.shared_storage}, folder));
 		}
 		let image;
 		try {

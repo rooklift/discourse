@@ -1226,6 +1226,33 @@ test("shared folder: a change by someone else since your read blocks a blind rew
 	assert(!run_file_tool(storages("Opus"), tool("write_file", {filename: "mine.md", content: "x"}), opus).announce, "private changes aren't announced");
 });
 
+test("shared folder: a file missing from the folder named, but in the other one, is pointed out", () => {
+	let root = temp_dir();
+	let shared = new_storage(root, "shared");
+	let mine = new_storage(root, "Opus");
+	let run = (name, input, storages = {private: mine, shared}) => run_file_tool(storages, tool(name, input), "Opus");
+	shared.write("Sky.svg", "<svg/>", "Luna");
+	mine.write("notes.md", "mine", "Opus");
+
+	// The usual slip: reading with folder "shared", then leaving folder off the edit.
+	let r = run("edit_file", {filename: "sky.svg", old_text: "<svg/>", new_text: "<svg></svg>"});
+	assert.strictEqual(r.content, "Error: No file called sky.svg in your private folder, but the shared folder has Sky.svg. To use that one, set folder to \"shared\".");
+	assert.strictEqual(r.summary, "tried edit_file on \"sky.svg\", error: " + r.content.slice("Error: ".length));
+	assert.strictEqual(shared.read("Sky.svg").text, "<svg/>", "nothing is edited on the model's behalf");
+	for (let [name, input] of [["read_file", {}], ["delete_file", {}], ["rename_file", {new_name: "x.svg"}], ["search_files", {query: "svg"}]]) {
+		assert(run(name, Object.assign({filename: "Sky.svg"}, input)).content.includes("but the shared folder has Sky.svg"), name);
+	}
+
+	r = run("read_file", {filename: "notes.md", folder: "shared"});
+	assert.strictEqual(r.content, "Error: No file called notes.md in the shared folder, but your private folder has notes.md. To use that one, set folder to \"private\".");
+
+	// In neither folder, or with no other folder to look in, the plain message stands.
+	assert.strictEqual(run("read_file", {filename: "nowhere.md"}).content, "Error: No file called nowhere.md.");
+	assert.strictEqual(run("read_file", {filename: "nowhere.md", folder: "shared"}).content, "Error: No file called nowhere.md.");
+	assert.strictEqual(run("read_file", {filename: "Sky.svg"}, {private: mine, shared: null}).content, "Error: No file called Sky.svg.");
+	assert.strictEqual(run("read_file", {filename: "Sky.svg"}, mine).content, "Error: No file called Sky.svg.");
+});
+
 test("in the room: shared changes and dice are announced to others; private tools are not", async () => {
 	let root = temp_dir();
 	let backend = fake_backend((name, req, n) => {
@@ -3116,6 +3143,12 @@ test("render_svg: errors, the session limit, numbering shared with the host's im
 	assert.strictEqual(over.content, `Error: The room has already rendered ${MAX_RENDERS} drawings this session, which is its limit.`);
 	let no_name = await room.run_render(room.get_participant("Opus"), {}, {renders: []});
 	assert.strictEqual(no_name.content, "Error: Say which file to draw, for example \"map.svg\".");
+
+	room.shared_storage.write("chart.svg", SVG_BOX, "Sonnet");
+	let elsewhere = await room.run_render(room.get_participant("Opus"), {filename: "chart.svg", preview: true}, {renders: [], previews: []});
+	assert.strictEqual(elsewhere.content, "Error: No file called chart.svg in your private folder, but the shared folder has chart.svg. To use that one, set folder to \"shared\".");
+	elsewhere = await room.run_render(room.get_participant("Opus"), {filename: "a.svg", folder: "shared", preview: true}, {renders: [], previews: []});
+	assert.strictEqual(elsewhere.content, "Error: No file called a.svg in the shared folder, but your private folder has a.svg. To use that one, set folder to \"private\".");
 });
 
 // ------------------------------------------------------------------------------------------------
