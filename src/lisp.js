@@ -204,6 +204,9 @@ function unknown_name(sym) {
 let S = null;
 
 function tick(n) {
+	if (!(n >= 0)) {							// A charge that went negative would switch every limit off.
+		throw new Error(`tick(${n})`);
+	}
 	S.steps += n;
 	if (S.steps >= S.check_at) {
 		check_limits();
@@ -235,7 +238,7 @@ function intern(name) {
 // ------------------------------------------------------------------------------------------------
 // Reading.
 
-const NUMBER = /^[+-]?(?:\d+\.?\d*(?:[eE][+-]?\d+)?|\.\d+(?:[eE][+-]?\d+)?)$/;
+const NUMBER = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;		// Each character can match in one way only, so a long near-number is refused at once.
 const CHAR_NAMES = {space: " ", newline: "\n", tab: "\t", nul: "\0", null: "\0", return: "\r", linefeed: "\n"};
 
 // A number as written, or null if the text isn't one.
@@ -792,17 +795,37 @@ function divide(a, b) {
 		let ha = hex_len(a);
 		let hb = hex_len(b);
 		tick((ha * hb) >> 12);
-		if (x % y === 0n) {
-			return norm(x / y);
-		}
-		let excess = Math.max(ha, hb) * 4 - 1000;		// Bits beyond what a double's range can take.
-		if (excess > 0) {
-			x >>= BigInt(excess);
-			y >>= BigInt(excess);
-		}
-		return Number(x) / Number(y);
+		return x % y === 0n ? norm(x / y) : big_ratio(x, y);
 	}
 	return Number(a) / Number(b);
+}
+
+// x / y for BigInts, as the nearest double, whatever their sizes: the quotient is worked out as
+// a whole number of about 68 bits, by shifting x, and the shift is undone afterwards. The lowest
+// bit stands for anything lost, so the rounding to a double goes the right way.
+
+function big_ratio(x, y) {
+	let negative = (x < 0n) !== (y < 0n);
+	x = x < 0n ? -x : x;
+	y = y < 0n ? -y : y;
+	let k = (hex_len(x) - hex_len(y)) * 4 - 68;
+	let scaled = k >= 0 ? x >> BigInt(k) : x << BigInt(-k);
+	let q = scaled / y;
+	if (scaled % y !== 0n || (k > 0 && (scaled << BigInt(k)) !== x)) {
+		q |= 1n;
+	}
+	let r = Number(q) * 2 ** Math.ceil(k / 2) * 2 ** Math.floor(k / 2);		// In two steps, since 2 ** k alone may be out of range.
+	return negative ? -r : r;
+}
+
+// The natural log of any number, including a whole number too big for a double.
+
+function natural_log(x) {
+	if (typeof x !== "bigint" || x <= 0n) {
+		return Math.log(Number(x));
+	}
+	let k = Math.max(0, hex_len(x) * 4 - 64);
+	return Math.log(Number(x >> BigInt(k))) + k * Math.LN2;
 }
 
 // quotient, remainder and modulo, on whole numbers.
@@ -960,7 +983,7 @@ function parse_radix(text, radix) {
 	}
 	let big = BigInt(radix);
 	let n = 0n;
-	tick(m[2].length + ((m[2].length ** 2) >> 8));		// Each digit multiplies everything so far.
+	tick(m[2].length + Math.floor(m[2].length ** 2 / 256));		// Each digit multiplies everything so far.
 	for (let c of m[2].toLowerCase()) {
 		let d = c >= "a" ? c.charCodeAt(0) - 87 : c.charCodeAt(0) - 48;
 		if (d >= radix) {
@@ -982,31 +1005,46 @@ function need_radix(who, r) {
 // Comparing.
 
 // Works through a list of what's left to compare, so nothing nests, and something that holds
-// itself (a vector can) runs out of steps instead of running forever.
+// itself (a vector can) runs out of steps instead of running forever. The list holds threes:
+// two values and -1, or two vectors and how far along them the comparing has got, so a vector
+// costs one entry however long it is.
 
 function is_equal(a, b) {
-	let todo = [a, b];
+	let todo = [a, b, -1];
 	while (todo.length > 0) {
+		let i = todo.pop();
 		b = todo.pop();
 		a = todo.pop();
+		if (i >= 0) {
+			if (i + 1 < a.length) {
+				todo.push(a, b, i + 1);
+			}
+			a = a[i];
+			b = b[i];
+		}
 		for (;;) {
 			tick(1);
 			if (a === b) {
 				break;
 			}
 			if (a instanceof Pair && b instanceof Pair) {
-				todo.push(a.car, b.car);
+				if (a.car !== b.car) {
+					todo.push(a.car, b.car, -1);
+				}
 				a = a.cdr;
 				b = b.cdr;
 				continue;
 			}
 			if (Array.isArray(a) && Array.isArray(b) && a.length === b.length) {
-				for (let i = 0; i < a.length; i++) {
-					todo.push(a[i], b[i]);
+				if (a.length > 0) {
+					todo.push(a, b, 0);
 				}
 				break;
 			}
 			return false;
+		}
+		if (todo.length > 3000000) {
+			fail("These are nested too deeply, or hold too many lists, to compare.");
 		}
 	}
 	return true;
@@ -1035,7 +1073,7 @@ function hash_key(key) {
 function key_part(k, out, depth) {
 	tick(1);
 	if (typeof k === "number" || typeof k === "bigint") {
-		out.push("n", String(k), " ");
+		out.push("n", typeof k === "bigint" ? fmt_num(k) : String(k), " ");
 	} else if (typeof k === "string") {
 		tick(k.length >> 3);
 		out.push("s", String(k.length), ":", k);		// With its length, so no string can pass for anything else.
@@ -1625,16 +1663,13 @@ function invoke(fn, args, node) {
 
 function apply_fn(f, args) {
 	tick(1);
-	if (f instanceof Prim) {
-		return call_prim(f, args);
-	}
-	if (!(f instanceof Lambda)) {
+	if (!(f instanceof Lambda) && !(f instanceof Prim)) {
 		fail(`${brief(f)} isn't a function, so it can't be called.`);
 	}
 	if (++S.callbacks > LIMITS.callbacks) {
 		fail(`Built-in functions that call your functions (map, for-each, sort and the like) were nested more than ${LIMITS.callbacks} deep, which is the limit. Recursion through your own functions can go much deeper.`);
 	}
-	let value = exec(f.node.c, bind(f, args));
+	let value = f instanceof Prim ? call_prim(f, args) : exec(f.node.c, bind(f, args));
 	S.callbacks--;
 	return value;
 }
@@ -1985,7 +2020,14 @@ function math_fn(name, fn, min = 1, max = 1) {
 }
 
 math_fn("exp", Math.exp);
-math_fn("log", (x, base) => base === undefined ? Math.log(x) : Math.log(x) / Math.log(base), 1, 2);
+def("log", 1, 2, (a) => {
+	for (let x of a) {
+		if (!is_number(x)) {
+			wrong("log", "a number", x);
+		}
+	}
+	return a.length === 1 ? natural_log(a[0]) : natural_log(a[0]) / natural_log(a[1]);
+});
 math_fn("sin", Math.sin);
 math_fn("cos", Math.cos);
 math_fn("tan", Math.tan);
@@ -2044,7 +2086,7 @@ def("number->string", 1, 2, (a) => {
 def("string->number", 1, 2, (a) => {
 	let text = need_string("string->number", a[0]);
 	let radix = a.length > 1 ? need_radix("string->number", a[1]) : 10;
-	tick((text.length ** 2) >> 12);
+	tick(Math.floor(text.length ** 2 / 4096) + (text.length >> 3));		// Not >>, which works in 32 bits: a long string's square doesn't fit.
 	let n = radix === 10 ? parse_number(text) : parse_radix(text, radix);
 	return n === null ? false : n;
 });
@@ -2185,6 +2227,7 @@ for (let [name, same] of [["assq assv", (x, y) => x === y], ["assoc", is_equal]]
 
 function columns(who, lists) {
 	let cols = lists.map(l => Array.isArray(l) ? l : items_of(l, who));
+	tick(cols.length);
 	let n = cols[0].length;
 	for (let c of cols) {
 		n = Math.min(n, c.length);
@@ -2197,6 +2240,7 @@ def("map", 2, Infinity, (a) => {
 	let {cols, n} = columns("map", a.slice(1));
 	let out = [];
 	for (let i = 0; i < n; i++) {
+		tick(cols.length);
 		out.push(apply_fn(f, cols.map(c => c[i])));
 	}
 	return list_from(out);
@@ -2206,6 +2250,7 @@ def("for-each", 2, Infinity, (a) => {
 	let f = need_fn("for-each", a[0]);
 	let {cols, n} = columns("for-each", a.slice(1));
 	for (let i = 0; i < n; i++) {
+		tick(cols.length);
 		apply_fn(f, cols.map(c => c[i]));
 	}
 	return VOID;
@@ -2247,7 +2292,8 @@ def("delete-duplicates", 1, 1, (a) => {
 	return list_from(out);
 });
 
-// fold and fold-right call (f item so-far); fold-left and reduce call (f so-far item).
+// fold, fold-right and reduce call (f item so-far); fold-left calls (f so-far item). reduce
+// starts from the first item, and gives its second argument only for an empty list.
 
 def("fold foldl", 3, 3, (a) => {
 	let f = need_fn("fold", a[0]);
@@ -2268,11 +2314,24 @@ def("fold-right foldr", 3, 3, (a) => {
 	return acc;
 });
 
-def("fold-left reduce", 3, 3, (a) => {
+def("fold-left", 3, 3, (a) => {
 	let f = need_fn("fold-left", a[0]);
 	let acc = a[1];
 	for (let x of items_of(a[2], "fold-left")) {
 		acc = apply_fn(f, [acc, x]);
+	}
+	return acc;
+});
+
+def("reduce", 3, 3, (a) => {
+	let f = need_fn("reduce", a[0]);
+	let items = items_of(a[2], "reduce");
+	if (items.length === 0) {
+		return a[1];
+	}
+	let acc = items[0];
+	for (let i = 1; i < items.length; i++) {
+		acc = apply_fn(f, [items[i], acc]);
 	}
 	return acc;
 });
@@ -2496,7 +2555,16 @@ def("substring", 2, 3, (a) => {
 });
 def("string-append", 0, Infinity, (a) => join(a.map(s => need_string("string-append", s))));
 def("string", 0, Infinity, (a) => {						// Anything, joined as display would show it: (string "n = " 5).
-	return join(a.map(display_text));
+	let parts = [];
+	let length = 0;
+	for (let v of a) {
+		let text = display_text(v);
+		length += text.length;
+		check_length(length);
+		tick(text.length >> 3);
+		parts.push(text);
+	}
+	return new_string(parts.join(""));
 });
 def("make-string", 1, 2, (a) => {
 	let ch = a.length > 1 ? need_char("make-string", a[1]) : " ";
@@ -2548,7 +2616,7 @@ def("string-index", 2, 2, (a) => {
 	let i = s.indexOf(need_string("string-index", a[1]));
 	return i < 0 ? false : i;
 });
-def("string-contains string-search-forward", 2, 2, (a) => {
+def("string-contains", 2, 2, (a) => {
 	let s = need_string("string-contains", a[0]);
 	tick(s.length >> 3);
 	let i = s.indexOf(need_string("string-contains", a[1]));
@@ -2588,7 +2656,7 @@ for (let [name, left] of [["string-pad-left", true], ["string-pad-right", false]
 		let s = typeof a[0] === "string" ? a[0] : display_text(a[0]);
 		let n = need_index(name, a[1], 0, LIMITS.string, "a width");
 		let ch = a.length > 2 ? need_char(name, a[2]) : " ";
-		return new_string(left ? s.padStart(n, ch) : s.padEnd(n, ch));
+		return new_string(left ? s.slice(Math.max(0, s.length - n)).padStart(n, ch) : s.slice(0, n).padEnd(n, ch));
 	});
 }
 def("char->integer", 1, 1, (a) => need_char("char->integer", a[0]).codePointAt(0));
@@ -2737,8 +2805,14 @@ def("printf", 1, Infinity, (a) => {
 });
 
 def("error", 0, Infinity, (a) => {
-	let parts = a.map((v, i) => show(v, i > 0, 300).text);
-	fail(`The program raised an error: ${parts.join(" ") || "(no message)"}`);
+	let parts = [];
+	let length = 0;
+	for (let i = 0; i < a.length && length < LIMITS.value; i++) {
+		let text = show(a[i], i > 0, 300).text;
+		length += text.length + 1;
+		parts.push(text);
+	}
+	fail(`The program raised an error: ${parts.join(" ").slice(0, LIMITS.value) || "(no message)"}`);
 });
 
 def("help", 0, 0, () => {

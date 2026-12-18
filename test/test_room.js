@@ -1225,6 +1225,9 @@ test("lisp: numbers are exact when whole, at any size, and doubles otherwise", (
 		["(list (string->number \"1e3\") (string->number \"ff\" 16) (string->number \"abc\") (string->number \"123456789012345678901234567890\") (string->number \"\"))", "(1000 255 #f 123456789012345678901234567890 #f)"],
 		["(list (exp 0) (log 100 10) (atan 1 1) (sin 0) (+ 0.1 0.2) 1e21 1e400 (- 1e400) .5 -0.0)", "(1 2 0.7853981633974483 0 0.30000000000000004 1e+21 +inf.0 -inf.0 0.5 0)"],
 		["(define (fact n) (if (= n 0) 1 (* n (fact (- n 1))))) (list (fact 25) (string-length (number->string (fact 1000))))", "(15511210043330985984000000 2568)"],
+		// Big whole numbers that don't divide evenly, and logs of them, go by way of their sizes, not a double's range.
+		["(define (fact n) (if (= n 0) 1 (* n (fact (- n 1))))) (list (/ (fact 170) 1000007) (/ (+ (expt 10 400) 1) (expt 10 100)) (/ 7 (+ (expt 10 320) 1)) (/ (- (expt 10 30)) 3) (/ (expt 10 400) 7))", "(7.257364813754302e+300 1e+300 7e-320 -3.333333333333333e+29 +inf.0)"],
+		["(list (log (expt 10 400)) (log (expt 2 64) 2) (log 100 10) (log 0))", "(921.0340371976182 64 2 -inf.0)"],
 		["(define (fib n) (let loop ((a 0) (b 1) (i 0)) (if (= i n) a (loop b (+ a b) (+ i 1))))) (fib 300)", "222232244629420445529739893461909967206666939096499764990979600"],
 	];
 	for (let [code, want] of cases) {
@@ -1239,6 +1242,9 @@ test("lisp: lists, vectors, hash tables and strings", () => {
 		["(list (memq 'b '(a b c)) (member \"b\" '(\"a\" \"b\")) (assq 'b '((a 1) (b 2))) (assoc \"b\" '((\"a\" . 1) (\"b\" . 2))) (memq 'z '(a)))", "((b c) (\"b\") (b 2) (\"b\" . 2) #f)"],
 		["(list (map + '(1 2 3) '(10 20 30)) (map (lambda (x) (* x x)) #(1 2 3)) (filter odd? (range 10)) (remove odd? (range 5)))", "((11 22 33) (1 4 9) (1 3 5 7 9) (0 2 4))"],
 		["(list (fold + 0 '(1 2 3)) (fold cons '() '(1 2 3)) (fold-left cons '() '(1 2 3)) (fold-right cons '() '(1 2 3)) (reduce + 0 '(1 2 3)))", "(6 (3 2 1) (((() . 1) . 2) . 3) (1 2 3) 6)"],
+		["(list (reduce max 0 '(-5 -3)) (reduce min 0 '(3 1 2)) (reduce - 0 '(1 2 3 4)) (reduce + 0 '()))", "(-3 1 2 0)"],
+		["(list (string-pad-left \"12345\" 3) (string-pad-right \"12345\" 3) (string-pad-right \"ab\" 4 #\\.))", "(\"345\" \"123\" \"ab..\")"],
+		["(let ((a (make-vector 3 '(1 #(2)))) (b (vector (list 1 (vector 2)) (list 1 (vector 2)) (list 1 (vector 2))))) (list (equal? a b) (equal? a (vector 1 2 3)) (equal? #() #()) (equal? #(1 2) #(1 2 3)) (equal? '(1 (2) 3) '(1 (2) 4))))", "(#t #f #t #f #f)"],
 		["(list (apply + 1 2 '(3 4)) (apply max (range 100000)) (any even? '(1 3 4)) (every even? '(2 4)) (count even? (range 10)) (find even? '(1 4 6)) (list-index even? '(1 4 6)))", "(10 99999 #t #t 5 4 1)"],
 		["(list (delete 2 '(1 2 3 2)) (delete-duplicates '(1 2 1 \"a\" \"a\" (1 2) (1 2))) (append-map (lambda (x) (list x x)) '(1 2)))", "((1 3) (1 2 \"a\" (1 2)) (1 1 2 2))"],
 		["(list (range 3) (range 2 5) (range 10 0 -3) (range 0 1 0.25) (iota 3 1))", "((0 1 2) (2 3 4) (10 7 4 1) (0 0.25 0.5 0.75) (1 2 3))"],
@@ -1414,6 +1420,20 @@ test("lisp: no program can tie up the room", () => {
 		`(define (f x) (case x ((${"1 ".repeat(9000)}) 'a) (else 'b))) (let loop () (f 0) (loop))`,
 		"(error (make-string 100000 #\\a) (range 100000))",
 	];
+	// Found by trying to break it: a charge that went negative (a 32-bit shift of a long
+	// string's length squared) and switched every limit off; a pattern for numbers that took
+	// seconds to reject one long near-number; and built-ins that handled 100,000 items for one
+	// step, the last two of which could take all the memory there was.
+	let found = [
+		"(define s (make-string 50000 #\\a)) (let loop () (string->number s) (loop))",
+		"(define s (string-append (make-string 99999 #\\1) \"x\")) (let loop ((i 0)) (when (< i 20) (string->number s) (loop (+ i 1))))",
+		"(define a (make-vector 100000 0)) (define b (make-vector 100000 \"\")) (define l (vector->list (make-vector 3000 a))) (length (delete b l))",
+		"(define a (make-vector 100000 0)) (define b (make-vector 100000 0)) (vector-fill! a a) (vector-fill! b b) (equal? a b)",
+		"(define big (- (expt 10 9999) 1)) (define k (vector->list (make-vector 100000 big))) (hash-ref (make-hash) k 0)",
+		"(define v (make-vector 100000 0)) (define cols (vector->list (make-vector 100000 v))) (apply for-each (lambda a 1) cols)",
+		"(define v (make-vector 100000 0)) (define cols (vector->list (make-vector 100000 v))) (apply map list cols)",
+		"(define big (make-vector 20000 1234)) (apply string (vector->list (make-vector 100000 big)))",
+	];
 	let full = [
 		"(let loop () (loop))",
 		"(define h (make-hash)) (for-each (lambda (i) (hash-set! h i i)) (range 100000)) (let loop ((acc '())) (loop (cons (hash->list h) acc)))",
@@ -1423,12 +1443,18 @@ test("lisp: no program can tie up the room", () => {
 		let r = lisp.run_lisp(code, opts);
 		let ms = Number(process.hrtime.bigint() - start) / 1e6;
 		assert(!r.bug, `the interpreter itself failed on ${code.slice(0, 60)}: ${r.bug}`);
-		assert(r.ok || /limit|raised an error/.test(r.error), `${code.slice(0, 60)}: ${r.error}`);
+		assert(r.ok || /limit|raised an error|to compare/.test(r.error), `${code.slice(0, 60)}: ${r.error}`);
 		assert(ms < limit, `${code.slice(0, 60)} took ${ms.toFixed(0)} ms`);
 	};
 	for (let code of hostile) {
 		check(code, {max_steps: 300000}, 1500);
 	}
+	for (let code of found) {
+		check(code, {max_steps: 3000000}, 1500);
+	}
+	assert.strictEqual(lisp.run_lisp("(string->number (make-string 60000 #\\a))").steps > 0, true, "steps only ever go up");
+	let message = lisp.run_lisp("(apply error (map (lambda (i) (make-string 300 #\\a)) (range 20000)))").error;
+	assert(message.startsWith("The program raised an error: aaa") && message.length < lisp.LIMITS.value + 100, "an error's message is cut like any value");
 	for (let code of full) {
 		check(code, {}, (lisp.LIMITS.seconds + 3) * 1000);
 	}
