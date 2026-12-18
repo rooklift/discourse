@@ -14,8 +14,29 @@
 const crypto = require("crypto");
 const {calculate, NAMES_HELP} = require("./calc");
 const {run_lisp, count_lines, LIMITS: LISP_LIMITS} = require("./lisp");
+const {error_message} = require("./storage");
 
 const thousands = (n) => n.toLocaleString("en-US");
+
+// run_lisp. with_files: the room has folders, so a program can be run from a file in one.
+
+function make_lisp_tool(with_files) {
+	let properties = {
+		code: {type: "string", description: `The program. For example: (define (fact n) (if (= n 0) 1 (* n (fact (- n 1))))) (fact 30)${with_files ? " Optional if you give filename." : ""}`},
+	};
+	if (with_files) {
+		properties.filename = {type: "string", description: "Optional. A program saved in a folder, to run in place of code or before it, e.g. primes.scm."};
+		properties.folder = {type: "string", enum: ["private", "shared"], description: "Optional: which folder filename is in, \"private\" (your own, the default) or \"shared\"."};
+	}
+	let files = with_files
+		? ` To keep a program, or work on one with the others, save it with write_file and give its filename here in place of code: it's read afresh each time, isn't resent in your messages, and can be up to ${thousands(LISP_LIMITS.file)} characters. With filename and code together, the file runs first and then the code, which can use what the file defines, so a file can be a library that a few lines of code call.`
+		: "";
+	return {
+		name: "run_lisp",
+		description: `Run a program in a small Lisp, for what arithmetic alone can't settle: simulating a game, counting or searching through every case, checking a puzzle's answer, exact arithmetic on whole numbers of any size. You get back what the program printed and the value of its last expression. The other models don't see the program or its result. Each run starts fresh: nothing defined in one call is there in the next. The language is Scheme-like: define, lambda, let (and named let), let*, letrec, if, cond, case, and, or, when, unless, do, begin, set!, quote and quasiquote. Tail calls are proper, so a loop written as recursion can run as long as it likes. There are lists, vectors, strings and hash tables (make-hash, hash-ref, hash-set!, hash-update!), with the usual functions and also sort, range, filter, fold, string-split and string-join; print shows its arguments as display does, with spaces between, and ends the line. Whole numbers are exact up to ${thousands(LISP_LIMITS.digits)} digits, and other numbers are double precision. (random n) gives a whole number from 0 to n-1 with real randomness. (help) lists everything there is. There are no macros or continuations, and no way to catch an error; a program can't reach files, the network or the clock. A run can take ${thousands(LISP_LIMITS.steps)} steps (each expression evaluated is one) and print ${thousands(LISP_LIMITS.output)} characters.${files}`,
+		input_schema: with_files ? {type: "object", properties} : {type: "object", properties, required: ["code"]},
+	};								// Not strict: see NOT_STRICT below. run_program checks every field.
+}
 
 const UTILITY_TOOLS = [
 	{
@@ -50,15 +71,7 @@ const UTILITY_TOOLS = [
 			required: ["expression"],
 		},
 	},
-	{
-		name: "run_lisp",
-		description: `Run a program in a small Lisp, for what arithmetic alone can't settle: simulating a game, counting or searching through every case, checking a puzzle's answer, exact arithmetic on whole numbers of any size. You get back what the program printed and the value of its last expression. The other models don't see the program or its result. Each run starts fresh: nothing defined in one call is there in the next. The language is Scheme-like: define, lambda, let (and named let), let*, letrec, if, cond, case, and, or, when, unless, do, begin, set!, quote and quasiquote. Tail calls are proper, so a loop written as recursion can run as long as it likes. There are lists, vectors, strings and hash tables (make-hash, hash-ref, hash-set!, hash-update!), with the usual functions and also sort, range, filter, fold, string-split and string-join; print shows its arguments as display does, with spaces between, and ends the line. Whole numbers are exact up to ${thousands(LISP_LIMITS.digits)} digits, and other numbers are double precision. (random n) gives a whole number from 0 to n-1 with real randomness. (help) lists everything there is. There are no macros or continuations, no way to catch an error, and no files, network or clock. A run can take ${thousands(LISP_LIMITS.steps)} steps (each expression evaluated is one) and print ${thousands(LISP_LIMITS.output)} characters.`,
-		input_schema: {
-			type: "object",
-			properties: {code: {type: "string", description: "The program. For example: (define (fact n) (if (= n 0) 1 (* n (fact (- n 1))))) (fact 30)"}},
-			required: ["code"],
-		},
-	},
+	make_lisp_tool(false),
 	{
 		name: "create_envelope",
 		description: "Put something in an envelope that the room keeps, to commit to it now and show it later: a guess, a prediction, or an answer you want to give before hearing anyone else's. Everyone is told you created it, and its label, but not what's inside, and the room guarantees the contents can't change. By default anyone can open it with open_envelope, which shows everyone what was inside, so when several people have written envelopes on the same question, one person can reveal them all at once. Set sealed if only you should be able to open it, for example a prediction to reveal yourself later; if you leave the room, your sealed envelopes are opened for everyone. Keep the contents out of your message to the room, or the envelope hides nothing. Envelopes last for this session only.",
@@ -577,25 +590,77 @@ function deal(envelopes, actor_name, input, roster, random_int) {
 
 // run_lisp: what the program printed and gave, for the model, and a line about it for the host,
 // whose Markdown transcript also gets the program and the result in full (detail). Private, like
-// a calculation, so there's nothing to announce.
+// a calculation, so there's nothing to announce. storages: {private, shared}, the model's
+// folders, either of which may be null.
 
-function run_program(input, random_int) {
+function run_program(input, random_int, storages) {
 
 	let one_line = (text, max) => {
 		let flat = text.trim().replace(/\s+/g, " ");
 		return flat.length > max ? `${flat.slice(0, max)}...` : flat;
 	};
 
-	let r = run_lisp(input.code, {random_int});
-	let code = typeof input.code === "string" ? input.code : "";
-	let lines = code.trim() ? count_lines(code) : 0;
-	let what = `a Lisp program${code.trim() ? `, ${one_line(code, 60)} (${lines === 1 ? "1 line" : `${lines} lines`}, ${thousands(r.steps)} step${r.steps === 1 ? "" : "s"})` : ""}`;
-	let detail = (content) => code.trim() ? {title: "The program, and what came back", blocks: [code.trim(), content]} : undefined;
+	// The file, if one was named.
+
+	let file = null;
+	let in_folder = "";
+	if (input.filename !== undefined && input.filename !== null) {
+		let folder = input.folder === undefined || input.folder === null ? "private" : input.folder;
+		let shown = typeof input.filename === "string" ? ` on ${JSON.stringify(input.filename.slice(0, 80))}` : "";
+		in_folder = folder === "shared" ? " in the shared folder" : "";
+		let refuse = (message) => ({content: `Error: ${message}`, is_error: true, summary: `tried run_lisp${shown}${in_folder}, error: ${message}`, announce: ""});
+		if (typeof input.filename !== "string") {
+			return refuse("filename must be the name of a file in a folder, for example \"primes.scm\".");
+		}
+		if (folder !== "private" && folder !== "shared") {
+			return refuse("folder must be \"private\" or \"shared\".");
+		}
+		if (!storages || !storages[folder]) {
+			return refuse("There are no folders in this room, so give the program as code.");
+		}
+		try {
+			file = storages[folder].read(input.filename);
+		} catch (error) {
+			return refuse(error_message(error, storages, folder));
+		}
+	}
+
+	let r = run_lisp(input.code, {random_int, file});
+	let code = typeof input.code === "string" && input.code.trim() ? input.code.trim() : "";
+	let lines = (file && file.text.trim() ? count_lines(file.text) : 0) + (code ? count_lines(code) : 0);
+	let sources = [file ? `${file.name}${in_folder}` : "", code ? one_line(code, 60) : ""].filter(Boolean);
+	let what = `a Lisp program${sources.length > 0 ? `, ${sources.join(", then ")} (${lines === 1 ? "1 line" : `${lines} lines`}, ${thousands(r.steps)} step${r.steps === 1 ? "" : "s"})` : ""}`;
 	let printed = r.output ? `${r.output.replace(/\n+$/, "")}${r.output_cut ? `\n(Cut off there: a run can print ${thousands(LISP_LIMITS.output)} characters.)` : ""}` : "";
 
+	// For the host: the file as it was when it ran (unless it's long), the code, and the result.
+
+	let detail = (content) => {
+		let blocks = [];
+		if (file) {
+			blocks.push(file.text.length > LISP_LIMITS.code
+				? `; ${file.name}${in_folder}: ${thousands(file.text.length)} characters, not copied here`
+				: `; ${file.name}${in_folder}, as it was when it ran\n${file.text.trim()}`);
+		}
+		if (code) {
+			blocks.push(code);
+		}
+		return blocks.length > 0 ? {title: "The program, and what came back", blocks: blocks.concat([content])} : undefined;
+	};
+
 	if (!r.ok) {
-		let where = r.line > 0 && lines > 1 ? ` on line ${r.line}` : "";
-		let content = `Error${where}: ${r.error}${printed ? `\nPrinted before the error:\n${printed}` : ""}`;
+
+		// Which text the mistake is in, and the line when it's known and worth saying.
+
+		let where = "";
+		if (r.source === "file") {
+			where = r.line > 0 ? ` on line ${r.line} of ${file.name}` : ` in ${file.name}`;
+		} else if (r.source === "code" && file) {
+			where = r.line > 0 && count_lines(code) > 1 ? ` on line ${r.line} of the code` : " in the code";
+		} else if (r.line > 0 && lines > 1) {
+			where = ` on line ${r.line}`;
+		}
+		let hint = !file && !code && storages && storages.private ? " Or give filename, to run a program saved in a folder." : "";
+		let content = `Error${where}: ${r.error}${hint}${printed ? `\nPrinted before the error:\n${printed}` : ""}`;
 		return {
 			content,
 			is_error: true,
@@ -632,9 +697,10 @@ function run_program(input, random_int) {
 // Returns {content, is_error, summary, announce}. announce is a notice for the other models.
 // run_lisp also returns detail, more for the host's transcript. A deal also returns entry: a log entry for the room to add, which shows each recipient their
 // own cards.
-// opts: {envelopes, random_int, roster, present}. roster is the names of everyone in the room,
-// and present those of them who aren't sitting out, the two things rounds and deals need to
-// know about it. A function in place of opts is taken as random_int.
+// opts: {envelopes, random_int, roster, present, storages}. roster is the names of everyone in
+// the room, and present those of them who aren't sitting out, the two things rounds and deals
+// need to know about it; storages is the model's folders, {private, shared}, for run_lisp. A
+// function in place of opts is taken as random_int.
 
 function run_utility_tool(tool_use, actor_name, opts = {}) {
 
@@ -772,7 +838,7 @@ function run_utility_tool(tool_use, actor_name, opts = {}) {
 		}
 
 		if (tool_use.name === "run_lisp") {
-			return run_program(input, random_int);
+			return run_program(input, random_int, opts.storages || null);
 		}
 
 		if (tool_use.name === "calculate") {
@@ -788,4 +854,4 @@ function run_utility_tool(tool_use, actor_name, opts = {}) {
 	return {content: `Unknown tool: ${tool_use.name}`, is_error: true, summary: "unknown tool", announce: ""};
 }
 
-module.exports = {UTILITY_TOOLS, UTILITY_TOOL_NAMES, run_utility_tool, new_envelopes, describe_opened, envelope_status, ENVELOPE_LIMITS, SHUFFLE_LIMITS};
+module.exports = {UTILITY_TOOLS, UTILITY_TOOL_NAMES, make_lisp_tool, run_utility_tool, new_envelopes, describe_opened, envelope_status, ENVELOPE_LIMITS, SHUFFLE_LIMITS};

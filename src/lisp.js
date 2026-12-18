@@ -33,7 +33,8 @@ const crypto = require("crypto");
 const v8 = require("v8");
 
 const LIMITS = {
-	code: 20000,							// Characters in a program.
+	code: 20000,							// Characters in a program given in the call, which stays in the model's context for good.
+	file: 100000,							// Characters in a program run from a file, which doesn't.
 	steps: 50000000,						// A second or two of work, as a rule.
 	seconds: 3,
 	megabytes: 256,							// Growth of the heap during a run.
@@ -82,6 +83,7 @@ const HINTS = {
 	"guard": "errors can't be caught: the run stops at the first one",
 	"with-exception-handler": "errors can't be caught: the run stops at the first one",
 	"raise": "use (error \"message\" value...)",
+	"load": "to run a program saved in a folder, give run_lisp its filename; code given with it runs afterwards",
 };
 
 class LispError extends Error {}			// Its message is meant for the model.
@@ -198,7 +200,7 @@ function unknown_name(sym) {
 }
 
 // The run in progress: {steps, check_at, max_steps, deadline, heap_limit, stack, callbacks, line,
-// out, out_len, out_cut, symbols, random_int, tail_node, tail_env, sym_*}. There's only ever one,
+// reading, out, out_len, out_cut, symbols, random_int, tail_node, tail_env, sym_*}. There's only ever one,
 // since a run never yields.
 
 let S = null;
@@ -260,7 +262,11 @@ function parse_number(text) {
 	return Number(text);
 }
 
-function read_program(src) {
+// first_line: one less than the number the pairs of this text's first line are stamped with,
+// which is how run_lisp tells a file's lines from those of the code that follows it. Messages
+// about the text itself count from 1.
+
+function read_program(src, first_line = 0) {
 
 	let pos = 0;
 	let line = 1;
@@ -405,7 +411,7 @@ function read_program(src) {
 		depth--;
 		let list = list_from(items, tail);
 		if (list instanceof Pair) {
-			list.line = start;
+			list.line = start + first_line;
 		}
 		return list;
 	}
@@ -414,7 +420,7 @@ function read_program(src) {
 		nest();
 		let form = read_form();
 		depth--;
-		return new Pair(intern(name), new Pair(form, NIL), start);
+		return new Pair(intern(name), new Pair(form, NIL), start + first_line);
 	}
 
 	function read_form() {
@@ -2828,16 +2834,31 @@ function count_lines(code) {
 
 // Runs a program. Never throws: returns
 //   {ok: true, output, output_cut, value, value_cut, steps}		value is null if the last expression gave none
-//   {ok: false, error, line, output, output_cut, steps, bug}		line is 0 if unknown; bug means the fault was the interpreter's own
-// opts: {random_int, max_steps, seconds}, for tests.
+//   {ok: false, error, line, source, output, output_cut, steps, bug}
+// line is 0 if unknown, and source says which text it's a line of: "file" or "code". bug means
+// the fault was the interpreter's own.
+//
+// opts.file, {name, text}, is a program to run first, in the same run: what it defines is there
+// for the code, which is then optional. opts.random_int, max_steps and seconds are for tests.
+
+const CODE_LINES = 1000000;					// With a file, the code's lines are numbered from here: more than any file has.
 
 function run_lisp(code, opts = {}) {
 
-	if (typeof code !== "string" || !code.trim()) {
-		return {ok: false, error: "code must be a non-empty string: the program to run.", line: 0, output: "", output_cut: false, steps: 0};
+	let file = opts.file || null;
+	let no_run = (error) => ({ok: false, error, line: 0, source: null, output: "", output_cut: false, steps: 0});
+	let too_long = (what, n, max) => no_run(`${what} is too long (${n.toLocaleString("en-US")} characters; at most ${max.toLocaleString("en-US")}).`);
+
+	if (file && (code === undefined || code === null || (typeof code === "string" && !code.trim()))) {
+		code = null;
+	} else if (typeof code !== "string" || !code.trim()) {
+		return no_run(file ? "code must be a string: what to run after the file." : "code must be a non-empty string: the program to run.");
 	}
-	if (code.length > LIMITS.code) {
-		return {ok: false, error: `The program is too long (${code.length.toLocaleString("en-US")} characters; at most ${LIMITS.code.toLocaleString("en-US")}).`, line: 0, output: "", output_cut: false, steps: 0};
+	if (code !== null && code.length > LIMITS.code) {
+		return too_long(file ? "The code" : "The program", code.length, LIMITS.code);
+	}
+	if (file && file.text.length > LIMITS.file) {
+		return too_long(file.name, file.text.length, LIMITS.file);
 	}
 
 	let outer = S;
@@ -2851,6 +2872,7 @@ function run_lisp(code, opts = {}) {
 		stack: [],
 		callbacks: 0,
 		line: 0,
+		reading: null,							// "file" or "code" while that text is being read, for an error in it.
 		out: [],
 		out_len: 0,
 		out_cut: false,
@@ -2866,9 +2888,18 @@ function run_lisp(code, opts = {}) {
 		run.sym_quasiquote = intern("quasiquote");
 		run.sym_splice = intern("unquote-splicing");
 
-		let forms = read_program(code.replaceAll("\r\n", "\n"));
+		let forms = [];
+		if (file) {
+			run.reading = "file";
+			forms = read_program(file.text.replaceAll("\r\n", "\n"));
+		}
+		if (code !== null) {
+			run.reading = "code";
+			forms = forms.concat(read_program(code.replaceAll("\r\n", "\n"), file ? CODE_LINES : 0));
+		}
+		run.reading = null;
 		if (forms.length === 0) {
-			fail("The program has nothing in it but comments.");
+			fail(file && code === null ? `${file.name} has no program in it.` : "The program has nothing in it but comments.");
 		}
 
 		let nodes = forms.map(compile);			// All of it first, so nothing runs if any of it is malformed.
@@ -2902,7 +2933,10 @@ function run_lisp(code, opts = {}) {
 			message = "The interpreter itself failed, which is a fault in the room and not in your program. The host can see what happened.";
 			bug = String(error?.stack || error);
 		}
-		return {ok: false, error: message, line: run.line, output: run.out.join(""), output_cut: run.out_cut, steps: run.steps, bug};
+		let in_code = !file || run.line > CODE_LINES;
+		let source = run.reading || (run.line > 0 ? (in_code ? "code" : "file") : null);
+		return {ok: false, error: message, line: file && in_code && run.line > 0 ? run.line - CODE_LINES : run.line, source,
+			output: run.out.join(""), output_cut: run.out_cut, steps: run.steps, bug};
 	} finally {
 		S = outer;
 	}

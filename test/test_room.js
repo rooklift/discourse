@@ -1564,6 +1564,110 @@ test("run_lisp in the room: private, like a calculation, with the program kept i
 	assert(fs.readFileSync(files.jsonl_path, "utf8").includes("\"tool\":\"run_lisp\""));
 });
 
+test("run_lisp from a file: a saved program runs by name, alone or before the code, from either folder", () => {
+	let root = temp_dir();
+	let storages = {private: new_storage(root, "claude-opus-5-5"), shared: new_storage(root, "shared")};
+	let library = "(define (square x)\n  (* x x))\n(define (first-of p)\n  (car p))";
+	storages.private.write("lib.scm", library, "Opus");
+	storages.private.write("main.scm", "(define (fact n) (if (= n 0) 1 (* n (fact (- n 1)))))\n(print \"twenty:\" (fact 20))\n(fact 5)", "Opus");
+	storages.shared.write("Shared.scm", "(define greeting \"hello from the shared folder\")\ngreeting", "Sonnet");
+	storages.private.write("broken.scm", "(define (f x)\n  (+ x 1)", "Opus");
+	storages.private.write("notes.md", "; just a comment", "Opus");
+	let run = (input, st = storages) => run_utility_tool({name: "run_lisp", input}, "Opus", {storages: st});
+
+	// The file alone.
+	let r = run({filename: "main.scm"});
+	assert.deepStrictEqual([r.content, r.is_error, r.announce], ["Printed:\ntwenty: 2432902008176640000\n=> 120", false, ""]);
+	assert.strictEqual(r.summary, "ran a Lisp program, main.scm (3 lines, 319 steps): => 120");
+	assert.deepStrictEqual(r.detail.blocks, ["; main.scm, as it was when it ran\n" + storages.private.read("main.scm").text, r.content]);
+	assert.strictEqual(run({filename: "main.scm", code: "  "}).content, r.content, "blank code is no code");
+
+	// The file, then code that uses what it defined.
+	r = run({filename: "lib.scm", code: "(square 12)"});
+	assert.strictEqual(r.content, "=> 144");
+	assert.strictEqual(r.summary, "ran a Lisp program, lib.scm, then (square 12) (5 lines, 9 steps): => 144");
+	assert.deepStrictEqual(r.detail.blocks, ["; lib.scm, as it was when it ran\n" + library, "(square 12)", "=> 144"]);
+	assert.strictEqual(run({filename: "lib.scm"}).content.slice(0, 41), "The program ran, but printed nothing, and", "a file of definitions alone has nothing to show");
+
+	// The shared folder, by any spelling of the name the folder accepts; nothing is announced.
+	r = run({filename: "shared.scm", folder: "shared"});
+	assert.deepStrictEqual([r.content, r.announce], ["=> \"hello from the shared folder\"", ""]);
+	assert.strictEqual(r.summary, "ran a Lisp program, Shared.scm in the shared folder (2 lines, 3 steps): => \"hello from the shared folder\"");
+
+	// A mistake is placed in the text it's in: the file's line even when the code made the call.
+	assert.strictEqual(run({filename: "lib.scm", code: "(first-of 5)"}).content, "Error on line 4 of lib.scm: car needs a pair, but was given 5.");
+	assert.strictEqual(run({filename: "lib.scm", code: "(square 2)\n(square 'x)"}).content, "Error on line 2 of lib.scm: * needs numbers, but was given x.");
+	assert.strictEqual(run({filename: "lib.scm", code: "(square 2)\n(cube 3)"}).content, "Error on line 2 of the code: Unknown name: cube.");
+	assert.strictEqual(run({filename: "lib.scm", code: "(cube 3)"}).content, "Error in the code: Unknown name: cube.");
+	assert.strictEqual(run({filename: "lib.scm", code: "(square 2"}).content, "Error in the code: The bracket opened on line 1 is never closed.");
+	assert.strictEqual(run({filename: "broken.scm", code: "(print 1)"}).content, "Error in broken.scm: The bracket opened on line 1 is never closed.");
+	assert.strictEqual(run({filename: "notes.md"}).content, "Error: notes.md has no program in it.");
+	assert.strictEqual(run({filename: "lib.scm", code: 5}).content, "Error: code must be a string: what to run after the file.");
+	assert.strictEqual(run({filename: "main.scm", code: "(load \"lib.scm\")"}).content.split("\n")[0], "Error in the code: Unknown name: load (to run a program saved in a folder, give run_lisp its filename; code given with it runs afterwards).");
+
+	// A file that can't be had: the same messages the file tools give, the other folder included.
+	assert.strictEqual(run({filename: "nowhere.scm"}).content, "Error: No file called nowhere.scm.");
+	assert.strictEqual(run({filename: "shared.scm"}).content, "Error: No file called shared.scm in your private folder, but the shared folder has Shared.scm. To use that one, set folder to \"shared\".");
+	assert.strictEqual(run({filename: "lib.scm", folder: "shared"}).content, "Error: No file called lib.scm in the shared folder, but your private folder has lib.scm. To use that one, set folder to \"private\".");
+	assert.strictEqual(run({filename: "../lib.scm"}).is_error, true);
+	assert.strictEqual(run({filename: 7}).content, "Error: filename must be the name of a file in a folder, for example \"primes.scm\".");
+	assert.strictEqual(run({filename: "lib.scm", folder: "public"}).content, "Error: folder must be \"private\" or \"shared\".");
+	assert.strictEqual(run({filename: "lib.scm"}, null).content, "Error: There are no folders in this room, so give the program as code.");
+	assert.strictEqual(run({filename: "lib.scm"}, {private: null, shared: null}).content, "Error: There are no folders in this room, so give the program as code.");
+	assert.strictEqual(run({filename: "nowhere.scm"}).summary, "tried run_lisp on \"nowhere.scm\", error: No file called nowhere.scm.");
+	assert.strictEqual(run({}).content, "Error: code must be a non-empty string: the program to run. Or give filename, to run a program saved in a folder.");
+	assert.strictEqual(run({}, null).content, "Error: code must be a non-empty string: the program to run.");
+
+	// A file can be longer than code may be, since it isn't resent in every request; the host's
+	// transcript then says how long it was instead of copying it.
+	let long = `(define total (+ ${"1 ".repeat(15000)}))\ntotal`;
+	storages.private.write("long.scm", long, "Opus");
+	r = run({filename: "long.scm"});
+	assert(long.length > lisp.LIMITS.code && r.content === "=> 15000");
+	assert.deepStrictEqual(r.detail.blocks, [`; long.scm: ${long.length.toLocaleString("en-US")} characters, not copied here`, "=> 15000"]);
+	assert.strictEqual(run({code: long}, null).content, `Error: The program is too long (${long.length.toLocaleString("en-US")} characters; at most 20,000).`);
+	let too_long = lisp.run_lisp(undefined, {file: {name: "huge.scm", text: "1 ".repeat(50001)}});
+	assert.deepStrictEqual([too_long.ok, too_long.error], [false, "huge.scm is too long (100,002 characters; at most 100,000)."]);
+
+	// The file is read afresh each time, and running one changes nothing in the folder.
+	storages.private.write("lib.scm", "(define (square x) (* x x x))", "Opus", true);
+	assert.strictEqual(run({filename: "lib.scm", code: "(square 2)"}).content, "=> 8");
+	assert.deepStrictEqual(storages.private.files().map(f => f.name).sort(), ["broken.scm", "lib.scm", "long.scm", "main.scm", "notes.md"]);
+});
+
+test("run_lisp from a file, in the room: one model saves a program in the shared folder, and another runs it", async () => {
+	let root = temp_dir();
+	let cfg = make_cfg({storage_dir: root, max_turns: 3, farewell_round: false, first_speaker: "Opus", transcript_dir: temp_dir()});
+	let program = "(define (count-letter letter word)\n  (count (lambda (c) (char=? c letter)) (string->list word)))";
+	let backend = fake_backend((name, req, n) => {
+		if (name === "Opus" && n === 0) return file_step(tool("write_file", {folder: "shared", filename: "letters.scm", content: program}));
+		if (name === "Opus" && n === 1) return speak("There's a letter counter in the shared folder, @Sonnet.");
+		if (name === "Sonnet" && n === 0) return file_step(tool("run_lisp", {filename: "letters.scm", folder: "shared", code: "(count-letter #\\r \"strawberry\")"}), tool("run_lisp", {filename: "letters.scm"}));
+		if (name === "Sonnet" && n === 1) return speak("It says three.");
+		return speak(`${name} ${n}`);
+	});
+	let room = new_room(cfg, backend, {template: "x", random: () => 0});
+	let files = require("../src/transcript").attach_transcript(room, cfg);
+	await room.run();
+
+	let sonnet = backend.calls.filter(c => c.name === "Sonnet")[1].req;
+	let results = sonnet.messages[sonnet.messages.length - 1].content.filter(b => b.type === "tool_result").map(b => b.content);
+	assert.deepStrictEqual(results, ["=> 3", "Error: No file called letters.scm in your private folder, but the shared folder has letters.scm. To use that one, set folder to \"shared\"."]);
+	let haiku = last_user_text(backend.calls.find(c => c.name === "Haiku").req);
+	assert(haiku.includes("It says three.") && haiku.includes("Opus created letters.scm in the shared folder") && !haiku.includes("ran a Lisp") && !haiku.includes("=> 3"), "writing the shared file is announced; running it isn't");
+	let md = fs.readFileSync(files.md_path, "utf8");
+	assert(md.includes("> *Sonnet ran a Lisp program, letters.scm in the shared folder, then (count-letter #\\r \"strawberry\") (3 lines, 71 steps): => 3.*"));
+	assert(md.includes(`\`\`\`\n; letters.scm in the shared folder, as it was when it ran\n${program}\n\`\`\`\n\n\`\`\`\n(count-letter #\\r "strawberry")\n\`\`\`\n\n\`\`\`\n=> 3\n\`\`\``));
+
+	// With folders, the tool takes a filename and nothing is required; without them it takes code alone.
+	let with_folders = sonnet.tools.find(t => t.name === "run_lisp");
+	assert.deepStrictEqual([Object.keys(with_folders.input_schema.properties), with_folders.input_schema.required, with_folders.strict], [["code", "filename", "folder"], undefined, undefined]);
+	assert(with_folders.description.includes("give its filename here") && room.participants[0].system === "x");
+	let bare = new_room(make_cfg(), fake_backend(() => speak("x")), {template: "x"}).participants[0].tools.find(t => t.name === "run_lisp");
+	assert.deepStrictEqual([Object.keys(bare.input_schema.properties), bare.input_schema.required], [["code"], ["code"]]);
+	assert(!bare.description.includes("filename"));
+});
+
 test("dice: defaults, ranges, bad input, and a fair spread", () => {
 	let r = run_utility_tool({name: "roll_dice", input: {}}, "Opus", () => 4);
 	assert.strictEqual(r.content, "You rolled a d6: 4. Everyone sees this result.");
@@ -2180,8 +2284,8 @@ test("strict tools: a chosen few, within the API's rules and well inside the gra
 test("tools without strict mode: a call missing its fields, or with the wrong kind, gets an error it can act on", async () => {
 	let dir = await make_library(["parable.txt: A parable."], {"parable.txt": PARABLE});
 	let calls = [
-		["run_lisp", {}, "Error: code must be a non-empty string: the program to run."],
-		["run_lisp", {code: ["(+ 1 2)"]}, "Error: code must be a non-empty string: the program to run."],
+		["run_lisp", {}, "Error: code must be a non-empty string: the program to run. Or give filename, to run a program saved in a folder."],
+		["run_lisp", {filename: ["a.scm"]}, "Error: filename must be the name of a file in a folder, for example \"primes.scm\"."],
 		["start_round", {}, "Error: label must be text, 1 to 100 characters."],
 		["start_round", {label: "x", participants: "everyone"}, "Error: participants must be a list of names, e.g. [\"Opus\", \"Sonnet\"]."],
 		["round_action", {}, "Error: action must be \"reveal\", \"abort\" or \"withdraw\"."],

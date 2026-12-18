@@ -17,7 +17,7 @@ const leak_check = require("./leak_check");
 const {PROVIDERS} = require("./config");
 const {build_system_prompt, clock_time} = require("./prompt");
 const {new_storage, make_file_tools, FILE_TOOL_NAMES, run_file_tool, error_message, LIMITS} = require("./storage");
-const {UTILITY_TOOLS, UTILITY_TOOL_NAMES, run_utility_tool, new_envelopes, describe_opened, envelope_status} = require("./utility_tools");
+const {UTILITY_TOOLS, UTILITY_TOOL_NAMES, make_lisp_tool, run_utility_tool, new_envelopes, describe_opened, envelope_status} = require("./utility_tools");
 const {make_render_tool, render_svg, PREVIEW_LONG_EDGE} = require("./render");
 const {make_zoom_tool, check_region, describe_region, zoom} = require("./zoom");
 const {load_library, find_item, catalogue, opening_history, prepare_item, LIBRARY_TOOLS, LIBRARY_TOOL_NAMES} = require("./library");
@@ -112,6 +112,7 @@ function new_room(cfg, backend, opts = {}) {
 	let shared = cfg.storage_dir ? new_storage(cfg.storage_dir, "shared") : null;
 	let file_tools = shared ? make_file_tools(true).concat([make_render_tool(true, MAX_RENDERS, MAX_PREVIEWS)]) : [];
 	let zoom_tool = make_zoom_tool(MAX_ZOOMS);
+	let utility_tools = shared ? UTILITY_TOOLS.map(t => t.name === "run_lisp" ? make_lisp_tool(true) : t) : UTILITY_TOOLS;	// With folders, run_lisp can run a file.
 
 	// The host's library, if there's one with anything in it.
 
@@ -143,7 +144,7 @@ function new_room(cfg, backend, opts = {}) {
 				name: p.name,
 				cfg: p,
 				storage: storage,					// Private folder, or null if storage is off.
-				tools: TOOLS.concat(cfg.host_present && (cfg.host_summoning || "tool") !== "mention" ? [CALL_HOST_TOOL] : [], UTILITY_TOOLS, [zoom_tool], storage ? file_tools : [], library_tools),
+				tools: TOOLS.concat(cfg.host_present && (cfg.host_summoning || "tool") !== "mention" ? [CALL_HOST_TOOL] : [], utility_tools, [zoom_tool], storage ? file_tools : [], library_tools),
 				system: build_system_prompt(cfg, p, opts.template ?? null, storage_info, library_info),
 				present: true,
 				sitting_out: false,					// True after sit_out, until someone @mentions this model.
@@ -1077,7 +1078,7 @@ const room_prototype = {
 				let r;
 				try {
 					r = UTILITY_TOOL_NAMES.includes(t.name)
-						? run_utility_tool(t, p.name, {envelopes: this.envelopes, roster: this.present_models().map(m => m.name), present: this.not_sitting_out()})
+						? run_utility_tool(t, p.name, {envelopes: this.envelopes, roster: this.present_models().map(m => m.name), present: this.not_sitting_out(), storages: {private: p.storage, shared: this.shared_storage}})
 						: run_file_tool({private: p.storage, shared: this.shared_storage}, t, actor);
 				} catch (error) {						// These shouldn't throw, but a tool call must never end the session.
 					r = {content: "Error: the tool failed unexpectedly.", is_error: true, summary: `tool ${t.name} failed unexpectedly`};
