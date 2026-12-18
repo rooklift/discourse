@@ -145,7 +145,11 @@ function markdown_for(entry, cfg) {
 	}
 
 	if (entry.kind === "tool_op") {
-		return `> *${entry.author} ${entry.summary}.*\n\n`;
+		let s = `> *${entry.author} ${entry.summary}.*\n\n`;
+		if (entry.detail) {						// A program a model ran, and what it got back: folded away, in full.
+			s += `<details><summary>${entry.detail.title}</summary>\n\n${entry.detail.blocks.map(fenced).join("\n\n")}\n\n</details>\n\n`;
+		}
+		return s;
 	}
 
 	if (entry.kind === "error") {
@@ -194,6 +198,15 @@ function markdown_for(entry, cfg) {
 	}
 
 	return s;
+}
+
+// Text as a Markdown code block. The fence is longer than any run of backticks inside, so the
+// text can't end it early (a backtick is quasiquote, in Lisp).
+
+function fenced(text) {
+	let longest = (text.match(/`+/g) || []).reduce((most, run) => Math.max(most, run.length), 2);
+	let fence = "`".repeat(longest + 1);
+	return `${fence}\n${text}\n${fence}`;
 }
 
 module.exports = {attach_transcript};

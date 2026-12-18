@@ -1,0 +1,2837 @@
+"use strict";
+
+// A small Lisp for the models: a Scheme-like language, read and evaluated by the code in this
+// file, so nothing a model types is ever handed to JavaScript to run. A program can compute,
+// print and draw random numbers; it has no way to reach files, the network, the clock, or
+// anything else outside itself, and each run starts from nothing.
+//
+// Evaluation is synchronous, so a program blocks the room while it runs. Three things keep that
+// short, whatever the program does:
+//   steps   every expression evaluated costs a step, and every built-in that loops costs a step
+//           for each item, so the step limit bounds the work;
+//   depth   the evaluator keeps its own stack of what's waiting for a value, instead of nesting
+//           in JavaScript's, so deep recursion is counted and stopped, never a crash (and a tail
+//           call needs no stack at all, so a loop written as one runs as long as it likes);
+//   time    the clock is checked every few thousand steps, in case some step is slower than
+//           it's charged for.
+// Memory mostly follows from the step limit, since nothing can be built without paying steps for
+// it: a pair, a vector slot or a call costs at least a step, and a string a step per 8
+// characters. That still allows a few hundred megabytes at the worst, so the heap is watched
+// too, and a run that has grown it too far is stopped.
+//
+// A program is read into lists, compiled into a tree of nodes (where let, cond, do and the other
+// conveniences become calls, ifs and lambdas, and anything malformed is reported before a line
+// has run), then evaluated by exec.
+//
+// Values: numbers and big whole numbers (JS numbers and BigInts), strings (a character is a
+// one-character string), booleans, symbols, pairs and the empty list, vectors (JS arrays), hash
+// tables, and functions. Whole numbers are exact at any size: arithmetic on them moves to BigInt
+// when a result is too big for a double to hold exactly, and back when it fits again. Pairs
+// can't be changed once made, so a list can never loop back on itself.
+
+const crypto = require("crypto");
+const v8 = require("v8");
+
+const LIMITS = {
+	code: 20000,							// Characters in a program.
+	steps: 50000000,						// A second or two of work, as a rule.
+	seconds: 3,
+	megabytes: 256,							// Growth of the heap during a run.
+	depth: 100000,							// Expressions waiting on one inside them: about one per call that isn't a tail call.
+	callbacks: 200,							// Built-ins calling the program's functions, inside each other (these do nest in JavaScript's stack).
+	nesting: 200,							// Brackets inside brackets, when reading.
+	string: 100000,							// Characters in one string.
+	vector: 100000,							// Items in one vector.
+	digits: 10000,							// Decimal digits in a whole number.
+	output: 4000,							// Characters printed, since the result stays in the model's context for good.
+	value: 2000,							// Characters of the final value.
+};
+
+const MAX_HEX = Math.ceil(LIMITS.digits * Math.log2(10) / 4);		// The digit limit, in hex digits.
+const BIG_SAFE = BigInt(Number.MAX_SAFE_INTEGER);
+
+const SPECIAL = new Set(["quote", "quasiquote", "unquote", "unquote-splicing", "if", "define", "set!", "lambda", "let", "let*", "letrec", "letrec*",
+	"begin", "cond", "case", "and", "or", "when", "unless", "do", "assert", "import", "else", "=>"]);
+
+// Names a model might reach for from another Lisp, with what to use here.
+
+const HINTS = {
+	"nil": "the empty list is '(), and false is #f",
+	"t": "true is #t",
+	"defun": "define a function with (define (name args...) body...)",
+	"defn": "define a function with (define (name args...) body...)",
+	"fn": "write (lambda (args...) body...)",
+	"setq": "use set!, or define for a new name",
+	"setf": "use set!, or define for a new name",
+	"progn": "use begin",
+	"while": "loop with do, a named let, or (for-each f (range n))",
+	"for": "loop with do, a named let, or (for-each f (range n))",
+	"loop": "loop with do, a named let, or (for-each f (range n))",
+	"dotimes": "loop with do, a named let, or (for-each f (range n))",
+	"dolist": "use (for-each f list)",
+	"set-car!": "pairs can't be changed here; build a new list, or use a vector",
+	"set-cdr!": "pairs can't be changed here; build a new list, or use a vector",
+	"values": "return a list instead",
+	"call-with-values": "return a list instead",
+	"let-values": "return a list instead",
+	"define-record-type": "use a vector, a list or a hash table",
+	"define-syntax": "there are no macros",
+	"define-macro": "there are no macros",
+	"call/cc": "there are no continuations",
+	"call-with-current-continuation": "there are no continuations",
+	"guard": "errors can't be caught: the run stops at the first one",
+	"with-exception-handler": "errors can't be caught: the run stops at the first one",
+	"raise": "use (error \"message\" value...)",
+};
+
+class LispError extends Error {}			// Its message is meant for the model.
+
+function fail(message) {
+	throw new LispError(message);
+}
+
+class Sym {
+	constructor(name) {
+		this.name = name;
+		this.special = SPECIAL.has(name);
+	}
+}
+
+class Pair {
+	constructor(car, cdr, line = 0) {
+		this.car = car;
+		this.cdr = cdr;
+		this.line = line;					// Where it was written, for the first pair of each form in the program.
+	}
+}
+
+class Lambda {
+	constructor(node, env) {
+		this.node = node;					// The LAMBDA node it was made from: its parameters, body and name.
+		this.env = env;
+	}
+}
+
+class Prim {
+	constructor(name, min, max, fn) {
+		this.name = name;
+		this.min = min;
+		this.max = max;
+		this.fn = fn;						// Takes the arguments as one array.
+	}
+}
+
+// A hash table. Each entry is kept under a key of the map's own kind (see hash_key), with the
+// key the program gave beside its value.
+
+class Hash {
+	constructor() {
+		this.map = new Map();
+	}
+}
+
+const NIL = Object.freeze({nil: true});		// The empty list.
+const VOID = Object.freeze({void: true});	// What define, display and the like give back.
+
+// The variables of one call: the function's parameter names (its own list, shared by every call)
+// beside this call's values, and a map for anything defined inside. Names are Syms and lookups
+// compare them, never use them as property names, so no name can reach anything of JavaScript's.
+
+class Env {
+
+	constructor(names, vals, parent) {
+		this.names = names;
+		this.vals = vals;
+		this.more = null;
+		this.parent = parent;
+	}
+
+	get(sym) {
+		for (let e = this; e !== null; e = e.parent) {
+			let names = e.names;
+			for (let i = 0; i < names.length; i++) {
+				if (names[i] === sym) {
+					return e.vals[i];
+				}
+			}
+			if (e.more !== null) {
+				let v = e.more.get(sym);
+				if (v !== undefined) {
+					return v;
+				}
+			}
+		}
+		unknown_name(sym);
+	}
+
+	set(sym, value) {
+		for (let e = this; e !== null; e = e.parent) {
+			let i = e.names.indexOf(sym);
+			if (i >= 0) {
+				e.vals[i] = value;
+				return;
+			}
+			if (e.more !== null && e.more.has(sym)) {
+				e.more.set(sym, value);
+				return;
+			}
+		}
+		unknown_name(sym);
+	}
+
+	define(sym, value) {
+		let i = this.names.indexOf(sym);
+		if (i >= 0) {
+			this.vals[i] = value;
+			return;
+		}
+		if (this.more === null) {
+			this.more = new Map();
+		}
+		this.more.set(sym, value);
+	}
+}
+
+function unknown_name(sym) {
+	let hint = Object.hasOwn(HINTS, sym.name) ? ` (${HINTS[sym.name]})` : "";
+	fail(sym.special ? `"${sym.name}" can't be used here.` : `Unknown name: ${sym.name}${hint}.`);
+}
+
+// The run in progress: {steps, check_at, max_steps, deadline, heap_limit, stack, callbacks, line,
+// out, out_len, out_cut, symbols, random_int, tail_node, tail_env, sym_*}. There's only ever one,
+// since a run never yields.
+
+let S = null;
+
+function tick(n) {
+	S.steps += n;
+	if (S.steps >= S.check_at) {
+		check_limits();
+	}
+}
+
+function check_limits() {
+	if (S.steps > S.max_steps) {
+		fail(`The program used more than ${S.max_steps.toLocaleString("en-US")} steps, which is the limit for one run. If it wasn't looping forever, try a smaller case or a faster method.`);
+	}
+	if (Date.now() > S.deadline) {
+		fail(`The program ran for more than ${LIMITS.seconds} seconds, which is the limit for one run. Try a smaller case or a faster method.`);
+	}
+	if (v8.getHeapStatistics().used_heap_size > S.heap_limit) {
+		fail(`The program used more than about ${LIMITS.megabytes} MB of memory, which is the limit for one run. Try a smaller case, or keep less of what it builds.`);
+	}
+	S.check_at = Math.min(S.max_steps + 1, S.steps + 4096);
+}
+
+function intern(name) {
+	let s = S.symbols.get(name);
+	if (!s) {
+		s = new Sym(name);
+		S.symbols.set(name, s);
+	}
+	return s;
+}
+
+// ------------------------------------------------------------------------------------------------
+// Reading.
+
+const NUMBER = /^[+-]?(?:\d+\.?\d*(?:[eE][+-]?\d+)?|\.\d+(?:[eE][+-]?\d+)?)$/;
+const CHAR_NAMES = {space: " ", newline: "\n", tab: "\t", nul: "\0", null: "\0", return: "\r", linefeed: "\n"};
+
+// A number as written, or null if the text isn't one.
+
+function parse_number(text) {
+	if (!NUMBER.test(text)) {
+		if (text === "+inf.0" || text === "-inf.0") {
+			return text[0] === "+" ? Infinity : -Infinity;
+		}
+		return text === "+nan.0" || text === "-nan.0" ? NaN : null;
+	}
+	if (/^[+-]?\d+$/.test(text) && text.length > 15) {
+		let digits = text.replace(/^[+-]?0*/, "");
+		if (digits.length > LIMITS.digits) {
+			fail(`A whole number can have at most ${LIMITS.digits.toLocaleString("en-US")} digits.`);
+		}
+		return norm(BigInt(text.replace(/^\+/, "")));
+	}
+	return Number(text);
+}
+
+function read_program(src) {
+
+	let pos = 0;
+	let line = 1;
+	let depth = 0;
+
+	let is_delimiter = (c) => c === undefined || c === "(" || c === ")" || c === "[" || c === "]" || c === "\"" || c === ";" || /\s/.test(c);
+
+	function skip() {						// Blanks and comments.
+		for (;;) {
+			let c = src[pos];
+			if (c === "\n") {
+				line++;
+				pos++;
+			} else if (c !== undefined && /\s/.test(c)) {
+				pos++;
+			} else if (c === ";") {
+				while (pos < src.length && src[pos] !== "\n") {
+					pos++;
+				}
+			} else if (c === "#" && src[pos + 1] === "|") {
+				let start = line;
+				let open = 1;
+				pos += 2;
+				while (open > 0) {
+					if (pos >= src.length) {
+						fail(`The comment opened with #| on line ${start} is never closed.`);
+					}
+					if (src[pos] === "|" && src[pos + 1] === "#") {
+						open--;
+						pos += 2;
+					} else if (src[pos] === "#" && src[pos + 1] === "|") {
+						open++;
+						pos += 2;
+					} else {
+						if (src[pos] === "\n") {
+							line++;
+						}
+						pos++;
+					}
+				}
+			} else if (c === "#" && src[pos + 1] === ";") {
+				pos += 2;
+				nest();
+				read_form();					// Read the form it comments out, and drop it.
+				depth--;
+			} else {
+				return;
+			}
+		}
+	}
+
+	function read_string() {
+		let start = line;
+		let out = "";
+		pos++;
+		for (;;) {
+			if (pos >= src.length) {
+				fail(`The string opened on line ${start} is never closed.`);
+			}
+			let c = src[pos++];
+			if (c === "\"") {
+				return out;
+			}
+			if (c === "\n") {
+				line++;
+			}
+			if (c !== "\\") {
+				out += c;
+				continue;
+			}
+			let e = src[pos++];
+			if (e === "n") {
+				out += "\n";
+			} else if (e === "t") {
+				out += "\t";
+			} else if (e === "r") {
+				out += "\r";
+			} else if (e === "0") {
+				out += "\0";
+			} else if (e === "\\" || e === "\"") {
+				out += e;
+			} else if (e === "x") {
+				let m = /^([0-9a-fA-F]{1,6});/.exec(src.slice(pos, pos + 7));
+				if (!m || !valid_code_point(parseInt(m[1], 16))) {
+					fail(`Bad \\x escape in the string on line ${line}: write it as \\x41; with the character's number in hex.`);
+				}
+				out += String.fromCodePoint(parseInt(m[1], 16));
+				pos += m[0].length;
+			} else if (e === "\n") {
+				line++;							// A backslash at the end of a line carries the string on.
+				while (src[pos] === " " || src[pos] === "\t") {
+					pos++;
+				}
+			} else {
+				fail(`Unknown escape \\${e === undefined ? "" : e} in the string on line ${line}. The escapes are \\n, \\t, \\\\ and \\".`);
+			}
+		}
+	}
+
+	function nest() {
+		if (++depth > LIMITS.nesting) {
+			fail(`The program nests more than ${LIMITS.nesting} deep (line ${line}).`);
+		}
+	}
+
+	function read_list(close, start) {
+		nest();
+		let items = [];
+		let tail = NIL;
+		for (;;) {
+			skip();
+			let c = src[pos];
+			if (c === undefined) {
+				fail(`The bracket opened on line ${start} is never closed.`);
+			}
+			if (c === ")" || c === "]") {
+				if (c !== close) {
+					fail(`A "${close === ")" ? "(" : "["}" opened on line ${start} is closed with "${c}" on line ${line}.`);
+				}
+				pos++;
+				break;
+			}
+			if (c === "." && is_delimiter(src[pos + 1])) {
+				if (items.length === 0) {
+					fail(`A lone "." on line ${line} has nothing before it.`);
+				}
+				pos++;
+				skip();
+				if (src[pos] === ")" || src[pos] === "]") {
+					fail(`A lone "." on line ${line} has nothing after it.`);
+				}
+				tail = read_form();
+				skip();
+				if (src[pos] !== close) {
+					fail(`After ". x" on line ${line} the list should close.`);
+				}
+				pos++;
+				break;
+			}
+			items.push(read_form());
+		}
+		depth--;
+		let list = list_from(items, tail);
+		if (list instanceof Pair) {
+			list.line = start;
+		}
+		return list;
+	}
+
+	function quoted(name, start) {
+		nest();
+		let form = read_form();
+		depth--;
+		return new Pair(intern(name), new Pair(form, NIL), start);
+	}
+
+	function read_form() {
+		skip();
+		let c = src[pos];
+		let start = line;
+		if (c === undefined) {
+			fail("The program ends in the middle of something.");
+		}
+		if (c === "(" || c === "[") {
+			pos++;
+			return read_list(c === "(" ? ")" : "]", start);
+		}
+		if (c === ")" || c === "]") {
+			fail(`There's a "${c}" on line ${line} with no bracket open for it to close.`);
+		}
+		if (c === "'") {
+			pos++;
+			return quoted("quote", start);
+		}
+		if (c === "`") {
+			pos++;
+			return quoted("quasiquote", start);
+		}
+		if (c === ",") {
+			pos++;
+			if (src[pos] === "@") {
+				pos++;
+				return quoted("unquote-splicing", start);
+			}
+			return quoted("unquote", start);
+		}
+		if (c === "\"") {
+			return read_string();
+		}
+		if (c === "#" && src[pos + 1] === "(") {
+			pos += 2;
+			let items = [];
+			for (let p = read_list(")", start); p instanceof Pair; p = p.cdr) {
+				items.push(p.car);
+			}
+			return items;
+		}
+		if (c === "#" && src[pos + 1] === "\\") {
+			pos += 2;
+			let from = pos;
+			pos += src.codePointAt(pos) > 0xffff ? 2 : 1;		// Any one character, even a bracket.
+			while (!is_delimiter(src[pos])) {
+				pos++;
+			}
+			let name = src.slice(from, pos);
+			if (name === "") {
+				fail(`#\\ on line ${line} has no character after it.`);
+			}
+			if ([...name].length === 1) {
+				return name;
+			}
+			if (Object.hasOwn(CHAR_NAMES, name)) {
+				return CHAR_NAMES[name];
+			}
+			if (/^x[0-9a-fA-F]{1,6}$/.test(name) && valid_code_point(parseInt(name.slice(1), 16))) {
+				return String.fromCodePoint(parseInt(name.slice(1), 16));
+			}
+			fail(`Unknown character #\\${name.slice(0, 20)} on line ${line}.`);
+		}
+		let from = pos;
+		while (!is_delimiter(src[pos])) {
+			pos++;
+		}
+		let text = src.slice(from, pos);
+		if (text === "#t" || text === "#true") {
+			return true;
+		}
+		if (text === "#f" || text === "#false") {
+			return false;
+		}
+		let n = parse_number(text);
+		if (n !== null) {
+			return n;
+		}
+		if (/^[+-]?\d+\/\d+$/.test(text)) {
+			fail(`There are no fractions here: for ${text} on line ${line}, write (/ ${text.replace("/", " ")}).`);
+		}
+		if (text[0] === "#" || text === ".") {
+			fail(`"${text.slice(0, 20)}" on line ${line} isn't something this Lisp reads.`);
+		}
+		return intern(text);
+	}
+
+	let forms = [];
+	for (;;) {
+		skip();
+		if (pos >= src.length) {
+			return forms;
+		}
+		forms.push(read_form());
+	}
+}
+
+function valid_code_point(n) {
+	return Number.isInteger(n) && n >= 0 && n <= 0x10ffff && !(n >= 0xd800 && n <= 0xdfff);
+}
+
+// ------------------------------------------------------------------------------------------------
+// Lists.
+
+function list_from(items, tail = NIL) {
+	let list = tail;
+	for (let i = items.length - 1; i >= 0; i--) {
+		list = new Pair(items[i], list);
+	}
+	return list;
+}
+
+// The items of a proper list, as an array.
+
+function items_of(list, who) {
+	let items = [];
+	let p = list;
+	for (; p instanceof Pair; p = p.cdr) {
+		items.push(p.car);
+	}
+	if (p !== NIL) {
+		wrong(who, "a list", list);
+	}
+	tick(items.length);
+	return items;
+}
+
+// ------------------------------------------------------------------------------------------------
+// Printing. display shows strings bare; write shows them quoted, as they'd be typed.
+
+function fmt_num(v) {
+	if (typeof v === "bigint") {
+		let h = hex_len(v);
+		tick((h * h) >> 12);
+		return v.toString();
+	}
+	if (Number.isNaN(v)) {
+		return "+nan.0";
+	}
+	if (!Number.isFinite(v)) {
+		return v > 0 ? "+inf.0" : "-inf.0";
+	}
+	if (Number.isInteger(v) && !Number.isSafeInteger(v) && Math.abs(v) < 1e21) {
+		return `${v}.0`;						// A whole number, but only as near as a double gets: marked, so it isn't taken for exact.
+	}
+	return String(v);
+}
+
+function quote_string(s) {
+	return `"${s.replace(/[\\"\n\t\r]/g, c => ({"\\": "\\\\", "\"": "\\\"", "\n": "\\n", "\t": "\\t", "\r": "\\r"})[c])}"`;
+}
+
+const QUOTE_MARKS = {"quote": "'", "quasiquote": "`", "unquote": ",", "unquote-splicing": ",@"};
+
+// Returns {text, cut}: at most max characters, and whether there was more. Stops as soon as it
+// has enough, so printing something huge (or a vector that holds itself) costs no more.
+
+function show(value, write = true, max = LIMITS.value) {
+
+	let parts = [];
+	let length = 0;
+	let cut = false;
+
+	function put(s) {
+		if (cut) {
+			return;
+		}
+		if (length + s.length > max) {
+			parts.push(s.slice(0, max - length));
+			length = max;
+			cut = true;
+		} else {
+			parts.push(s);
+			length += s.length;
+		}
+	}
+
+	function put_all(items, depth) {
+		for (let i = 0; i < items.length && !cut; i++) {
+			if (i > 0) {
+				put(" ");
+			}
+			go(items[i], depth + 1);
+		}
+	}
+
+	function go(v, depth) {
+		if (cut) {
+			return;
+		}
+		if (typeof v === "number" || typeof v === "bigint") {
+			put(fmt_num(v));
+		} else if (typeof v === "string") {
+			put(write ? quote_string(v.length > max ? v.slice(0, max) : v) : v);
+		} else if (typeof v === "boolean") {
+			put(v ? "#t" : "#f");
+		} else if (v === NIL) {
+			put("()");
+		} else if (v === VOID) {
+			put("#<void>");
+		} else if (v instanceof Sym) {
+			put(v.name);
+		} else if (v instanceof Lambda || v instanceof Prim) {
+			let name = v instanceof Prim ? v.name : v.node.name;
+			put(name ? `#<function ${name}>` : "#<function>");
+		} else if (depth > 50) {
+			put("...");
+		} else if (v instanceof Pair) {
+			if (v.car instanceof Sym && Object.hasOwn(QUOTE_MARKS, v.car.name) && v.cdr instanceof Pair && v.cdr.cdr === NIL) {
+				put(QUOTE_MARKS[v.car.name]);
+				go(v.cdr.car, depth + 1);
+				return;
+			}
+			put("(");
+			for (;;) {
+				go(v.car, depth + 1);
+				v = v.cdr;
+				if (v === NIL || cut) {
+					break;
+				}
+				if (!(v instanceof Pair)) {
+					put(" . ");
+					go(v, depth + 1);
+					break;
+				}
+				put(" ");
+			}
+			put(")");
+		} else if (Array.isArray(v)) {
+			put("#(");
+			put_all(v, depth);
+			put(")");
+		} else if (v instanceof Hash) {
+			put("#hash(");
+			let first = true;
+			for (let [key, val] of v.map.values()) {
+				if (cut) {
+					break;
+				}
+				put(first ? "(" : " (");
+				first = false;
+				go(key, depth + 1);
+				put(" . ");
+				go(val, depth + 1);
+				put(")");
+			}
+			put(")");
+		} else {
+			put("#<unknown>");
+		}
+	}
+
+	go(value, 0);
+	return {text: parts.join(""), cut};
+}
+
+function brief(v, max = 60) {				// For error messages.
+	let s = show(v, true, max);
+	return s.cut ? `${s.text}...` : s.text;
+}
+
+function wrong(who, want, got) {
+	fail(`${who} needs ${want}, but was given ${brief(got)}.`);
+}
+
+function emit(text) {
+	let room = LIMITS.output - S.out_len;
+	if (text.length > room) {
+		S.out_cut = true;
+		text = text.slice(0, room);
+	}
+	if (text) {
+		S.out.push(text);
+		S.out_len += text.length;
+	}
+}
+
+function emit_value(v, write) {
+	let s = show(v, write, LIMITS.output - S.out_len + 1);		// One more than fits, so emit knows there was more.
+	emit(s.text);
+}
+
+// ------------------------------------------------------------------------------------------------
+// Numbers. "Exact" means a whole number held exactly: a BigInt, or a double within the range
+// where every whole number has its own double. Arithmetic on two exact numbers is exact.
+
+function is_number(x) {
+	return typeof x === "number" || typeof x === "bigint";
+}
+
+function is_exact(x) {
+	return typeof x === "bigint" || Number.isSafeInteger(x);
+}
+
+function is_integer(x) {
+	return typeof x === "bigint" || Number.isInteger(x);
+}
+
+function hex_len(x) {
+	return typeof x === "bigint" ? x.toString(16).length : 14;
+}
+
+// A BigInt result, as the number it should be kept as: a double if it fits in one exactly.
+
+function norm(b) {
+	if (b >= -BIG_SAFE && b <= BIG_SAFE) {
+		return Number(b);
+	}
+	if (hex_len(b) > MAX_HEX + 1) {
+		fail(`A whole number grew past ${LIMITS.digits.toLocaleString("en-US")} digits, which is the limit.`);
+	}
+	return b;
+}
+
+function need_numbers(who, a, b) {
+	if (!is_number(a)) {
+		wrong(who, "numbers", a);
+	}
+	if (!is_number(b)) {
+		wrong(who, "numbers", b);
+	}
+}
+
+// Both exact, and either one is a BigInt or the result is too big for a double. Charged by size:
+// adding by the digits (the sum is a new number to keep), the rest by the work, about quadratic.
+
+function exact_op(op, a, b) {
+	let x = BigInt(a);
+	let y = BigInt(b);
+	if (op === "+" || op === "-") {
+		tick((hex_len(a) + hex_len(b)) >> 5);
+		return norm(op === "+" ? x + y : x - y);
+	}
+	tick((hex_len(a) * hex_len(b)) >> 12);
+	if (op === "*") {
+		return norm(x * y);
+	}
+	if (op === "quotient") {
+		return norm(x / y);
+	}
+	let r = x % y;
+	if (op === "modulo" && r !== 0n && (r < 0n) !== (y < 0n)) {
+		r += y;
+	}
+	return norm(r);
+}
+
+function arith(op, a, b) {
+	if (typeof a === "number" && typeof b === "number") {
+		let r = op === "+" ? a + b : (op === "-" ? a - b : a * b);
+		if (Number.isSafeInteger(r) || !Number.isSafeInteger(a) || !Number.isSafeInteger(b)) {
+			return r;
+		}
+		return exact_op(op, a, b);			// Two whole numbers whose result a double can't hold exactly.
+	}
+	need_numbers(op, a, b);
+	if (is_exact(a) && is_exact(b)) {
+		return exact_op(op, a, b);
+	}
+	let x = Number(a);
+	let y = Number(b);
+	return op === "+" ? x + y : (op === "-" ? x - y : x * y);
+}
+
+function divide(a, b) {
+	need_numbers("/", a, b);
+	if (b == 0) {
+		fail("Division by zero.");
+	}
+	if (typeof a === "number" && typeof b === "number") {
+		return a / b;
+	}
+	if (is_exact(a) && is_exact(b)) {
+		let x = BigInt(a);
+		let y = BigInt(b);
+		let ha = hex_len(a);
+		let hb = hex_len(b);
+		tick((ha * hb) >> 12);
+		if (x % y === 0n) {
+			return norm(x / y);
+		}
+		let excess = Math.max(ha, hb) * 4 - 1000;		// Bits beyond what a double's range can take.
+		if (excess > 0) {
+			x >>= BigInt(excess);
+			y >>= BigInt(excess);
+		}
+		return Number(x) / Number(y);
+	}
+	return Number(a) / Number(b);
+}
+
+// quotient, remainder and modulo, on whole numbers.
+
+function int_op(op, a, b) {
+	if (!is_integer(a)) {
+		wrong(op, "whole numbers", a);
+	}
+	if (!is_integer(b)) {
+		wrong(op, "whole numbers", b);
+	}
+	if (b == 0) {
+		fail(`${op}: division by zero.`);
+	}
+	if (typeof a === "number" && typeof b === "number") {
+		let r = a % b;							// Exact, for doubles.
+		if (op === "remainder") {
+			return r + 0;						// + 0 turns -0 into 0.
+		}
+		if (op === "modulo") {
+			return (r !== 0 && (r < 0) !== (b < 0) ? r + b : r) + 0;
+		}
+		return (a - r) / b + 0;
+	}
+	return exact_op(op, a, b);
+}
+
+function expt(a, b) {
+	need_numbers("expt", a, b);
+	if (is_exact(a) && is_exact(b) && b >= 0) {
+		if (b == 0 || a == 1) {
+			return 1;
+		}
+		if (a == 0) {
+			return 0;
+		}
+		if (a == -1) {
+			return BigInt(b) % 2n === 0n ? 1 : -1;
+		}
+		let bits = (typeof a === "bigint" ? hex_len(a) * 4 : Math.log2(Math.abs(a))) * Number(b);
+		if (!(bits <= MAX_HEX * 4 + 8)) {
+			fail(`(expt ${brief(a, 30)} ${brief(b, 30)}) would have more than ${LIMITS.digits.toLocaleString("en-US")} digits, which is the limit for a whole number.`);
+		}
+		tick(Math.floor(bits * bits / 65536));
+		return norm(BigInt(a) ** BigInt(b));
+	}
+	return Math.pow(Number(a), Number(b));
+}
+
+function expt_mod(base, exponent, modulus) {
+	for (let x of [base, exponent, modulus]) {
+		if (!is_exact(x)) {
+			wrong("expt-mod", "exact whole numbers", x);
+		}
+	}
+	if (exponent < 0 || modulus <= 0) {
+		fail("expt-mod needs an exponent of 0 or more, and a modulus above 0.");
+	}
+	let m = BigInt(modulus);
+	let b = ((BigInt(base) % m) + m) % m;
+	let cost = 1 + ((hex_len(modulus) ** 2) >> 11);
+	let result = 1n % m;
+	for (let bit of BigInt(exponent).toString(2)) {
+		tick(cost);
+		result = result * result % m;
+		if (bit === "1") {
+			result = result * b % m;
+		}
+	}
+	return norm(result);
+}
+
+function big_isqrt(n) {						// The whole part of the square root, by Newton's method.
+	if (n < 2n) {
+		return n;
+	}
+	let h = hex_len(n);
+	let cost = 1 + ((h * h) >> 12);
+	let x = 1n << BigInt(Math.ceil(h * 2) + 1);
+	for (;;) {
+		tick(cost);
+		let y = (x + n / x) >> 1n;
+		if (y >= x) {
+			return x;
+		}
+		x = y;
+	}
+}
+
+function isqrt(n) {
+	if (!is_exact(n) || n < 0) {
+		wrong("isqrt", "an exact whole number, 0 or more", n);
+	}
+	return norm(big_isqrt(BigInt(n)));
+}
+
+function square_root(x) {
+	if (!is_number(x)) {
+		wrong("sqrt", "a number", x);
+	}
+	if (x < 0) {
+		fail(`sqrt needs a number that's 0 or more, but was given ${brief(x)}.`);
+	}
+	if (typeof x === "number") {
+		return Math.sqrt(x);
+	}
+	let r = big_isqrt(x);
+	if (r * r === x) {
+		return norm(r);
+	}
+	let approx = Math.sqrt(Number(x));
+	return Number.isFinite(approx) ? approx : Number(r);
+}
+
+function round_even(x) {
+	let r = Math.round(x);
+	return (Math.abs(x % 1) === 0.5 && r % 2 !== 0 ? r - 1 : r) + 0;
+}
+
+function gcd(a, b) {
+	for (let x of [a, b]) {
+		if (!is_exact(x)) {
+			wrong("gcd", "exact whole numbers", x);
+		}
+	}
+	if (typeof a === "number" && typeof b === "number") {
+		a = Math.abs(a);
+		b = Math.abs(b);
+		while (b) {
+			[a, b] = [b, a % b];
+		}
+		return a;
+	}
+	let cost = 1 + ((hex_len(a) * hex_len(b)) >> 12);
+	let x = BigInt(a);
+	let y = BigInt(b);
+	x = x < 0n ? -x : x;
+	y = y < 0n ? -y : y;
+	while (y) {
+		tick(cost);
+		[x, y] = [y, x % y];
+	}
+	return norm(x);
+}
+
+// A whole number as written in another base, or null.
+
+function parse_radix(text, radix) {
+	let m = /^([+-]?)([0-9a-zA-Z]+)$/.exec(text);
+	if (!m) {
+		return null;
+	}
+	if (m[2].length * Math.log2(radix) > MAX_HEX * 4 + 8) {
+		fail(`A whole number can have at most ${LIMITS.digits.toLocaleString("en-US")} digits.`);
+	}
+	let big = BigInt(radix);
+	let n = 0n;
+	tick(m[2].length + ((m[2].length ** 2) >> 8));		// Each digit multiplies everything so far.
+	for (let c of m[2].toLowerCase()) {
+		let d = c >= "a" ? c.charCodeAt(0) - 87 : c.charCodeAt(0) - 48;
+		if (d >= radix) {
+			return null;
+		}
+		n = n * big + BigInt(d);
+	}
+	return norm(m[1] === "-" ? -n : n);
+}
+
+function need_radix(who, r) {
+	if (!Number.isInteger(r) || r < 2 || r > 36) {
+		wrong(who, "a base from 2 to 36", r);
+	}
+	return r;
+}
+
+// ------------------------------------------------------------------------------------------------
+// Comparing.
+
+// Works through a list of what's left to compare, so nothing nests, and something that holds
+// itself (a vector can) runs out of steps instead of running forever.
+
+function is_equal(a, b) {
+	let todo = [a, b];
+	while (todo.length > 0) {
+		b = todo.pop();
+		a = todo.pop();
+		for (;;) {
+			tick(1);
+			if (a === b) {
+				break;
+			}
+			if (a instanceof Pair && b instanceof Pair) {
+				todo.push(a.car, b.car);
+				a = a.cdr;
+				b = b.cdr;
+				continue;
+			}
+			if (Array.isArray(a) && Array.isArray(b) && a.length === b.length) {
+				for (let i = 0; i < a.length; i++) {
+					todo.push(a[i], b[i]);
+				}
+				break;
+			}
+			return false;
+		}
+	}
+	return true;
+}
+
+// What a hash table keeps an entry under. Numbers, booleans and symbols are their own keys, and
+// a string is marked as one. A list or vector is written out in full, so two that are equal?
+// find the same entry.
+
+function hash_key(key) {
+	if (typeof key === "string") {
+		tick(key.length >> 3);
+		return `s${key}`;
+	}
+	if (typeof key === "number" || typeof key === "bigint" || typeof key === "boolean" || key instanceof Sym) {
+		return key;
+	}
+	if (key instanceof Pair || key === NIL || Array.isArray(key)) {
+		let parts = [];
+		key_part(key, parts, 0);
+		return parts.join("");
+	}
+	fail(`A hash key must be a number, string, symbol or boolean, or a list or vector of those, but was given ${brief(key)}.`);
+}
+
+function key_part(k, out, depth) {
+	tick(1);
+	if (typeof k === "number" || typeof k === "bigint") {
+		out.push("n", String(k), " ");
+	} else if (typeof k === "string") {
+		tick(k.length >> 3);
+		out.push("s", String(k.length), ":", k);		// With its length, so no string can pass for anything else.
+	} else if (typeof k === "boolean") {
+		out.push(k ? "t" : "f");
+	} else if (k instanceof Sym) {
+		out.push("y", String(k.name.length), ":", k.name);
+	} else if (k === NIL) {
+		out.push("()");
+	} else if (depth >= 50) {
+		fail("A list or vector nested more than 50 deep can't be a hash key.");
+	} else if (k instanceof Pair) {
+		out.push("(");
+		for (; k instanceof Pair; k = k.cdr) {
+			key_part(k.car, out, depth + 1);
+		}
+		if (k !== NIL) {
+			out.push(".");
+			key_part(k, out, depth + 1);
+		}
+		out.push(")");
+	} else if (Array.isArray(k)) {
+		out.push("[");
+		for (let item of k) {
+			key_part(item, out, depth + 1);
+		}
+		out.push("]");
+	} else {
+		fail(`A hash key must be a number, string, symbol or boolean, or a list or vector of those, but one held ${brief(k)}.`);
+	}
+}
+
+// ------------------------------------------------------------------------------------------------
+// Compiling: lists, as read, into a tree of nodes for exec. Only a few kinds of node are left
+// afterwards; everything else in the language is written in terms of them here.
+//
+//   CONST    a: the value
+//   REF      a: the name
+//   IF       a: test, b: then, c: else or null
+//   DEFINE   a: the name, b: the value's node
+//   SET      a: the name, b: the value's node
+//   LAMBDA   a: parameter names (the rest name last, if there is one), b: whether there's a rest
+//            name, c: the body; name, for messages; self, for a function that can call itself by
+//            a name nothing else sees (a named let, a do loop)
+//   SEQ      a: two or more nodes; the value is the last one's
+//   AND, OR  a: two or more nodes
+//   CALL     a: the function's node, b: the arguments' nodes; src, the call as written
+
+const CONST = 0, REF = 1, IF = 2, DEFINE = 3, SET = 4, LAMBDA = 5, SEQ = 6, AND = 7, OR = 8, CALL = 9;
+
+class Node {
+	constructor(op, a = null, b = null, c = null) {
+		this.op = op;
+		this.a = a;
+		this.b = b;
+		this.c = c;
+		this.line = 0;
+		this.name = "";
+		this.self = null;
+		this.src = null;
+	}
+}
+
+function malformed(x) {
+	fail(`This ${x.car instanceof Sym ? `"${x.car.name}"` : "form"} isn't written the way it should be: ${brief(x, 120)}`);
+}
+
+function check_name(sym, x) {
+	if (!(sym instanceof Sym)) {
+		malformed(x);
+	}
+	if (sym.special) {
+		fail(`"${sym.name}" is part of the language, so it can't be used as a name: ${brief(x, 120)}`);
+	}
+	return sym;
+}
+
+function constant(value) {
+	return new Node(CONST, value);
+}
+
+function seq(nodes) {
+	return nodes.length === 0 ? constant(VOID) : (nodes.length === 1 ? nodes[0] : new Node(SEQ, nodes));
+}
+
+function call(fn, args) {
+	return new Node(CALL, fn, args);
+}
+
+function lambda(names, body, name = "", self = null) {
+	let n = new Node(LAMBDA, names, false, body);
+	n.name = name;
+	n.self = self ? [self] : null;
+	return n;
+}
+
+function hidden_name(name) {					// A name no program can write, for a value the compiler needs to hold on to.
+	let sym = new Sym(name);
+	sym.special = false;
+	return sym;
+}
+
+function compile_each(list, x) {
+	let nodes = [];
+	let p = list;
+	for (; p instanceof Pair; p = p.cdr) {
+		nodes.push(compile(p.car));
+	}
+	if (p !== NIL) {
+		malformed(x);
+	}
+	return nodes;
+}
+
+function compile_body(list, x) {				// One or more forms.
+	if (!(list instanceof Pair)) {
+		malformed(x);
+	}
+	return seq(compile_each(list, x));
+}
+
+// params: a list of names, perhaps ending ". rest", or one name that takes all the arguments.
+
+function compile_lambda(name, params, body, x) {
+	let names = [];
+	let p = params;
+	for (; p instanceof Pair; p = p.cdr) {
+		names.push(check_name(p.car, x));
+	}
+	if (p !== NIL) {
+		names.push(check_name(p, x));
+	}
+	if (!(body instanceof Pair)) {
+		fail(`A function needs a body: ${brief(x, 120)}`);
+	}
+	let n = lambda(names, seq(compile_each(body, x)), name);
+	n.b = p !== NIL;
+	return n;
+}
+
+// The bindings of a let or a do: ((name init) ...), or ((name init step) ...) for a do.
+
+function compile_bindings(list, x, with_steps = false) {
+	let names = [];
+	let inits = [];
+	let steps = [];
+	let b = list;
+	for (; b instanceof Pair; b = b.cdr) {
+		let parts = [];
+		let q = b.car;
+		for (; q instanceof Pair; q = q.cdr) {
+			parts.push(q.car);
+		}
+		if (q !== NIL || parts.length < 1 || parts.length > (with_steps ? 3 : 2)) {
+			malformed(x);
+		}
+		let name = check_name(parts[0], x);
+		names.push(name);
+		inits.push(parts.length > 1 ? named(compile(parts[1]), name) : constant(VOID));
+		steps.push(parts.length > 2 ? compile(parts[2]) : new Node(REF, name));
+	}
+	if (b !== NIL) {
+		malformed(x);
+	}
+	return {names, inits, steps};
+}
+
+function named(node, name) {					// A function takes the name it's first given, for messages.
+	if (node.op === LAMBDA && !node.name) {
+		node.name = name.name;
+	}
+	return node;
+}
+
+function compile(x) {
+	if (x instanceof Sym) {
+		if (x.special) {
+			fail(`"${x.name}" can't be used here.`);
+		}
+		return new Node(REF, x);
+	}
+	if (!(x instanceof Pair)) {
+		if (x === NIL) {
+			fail("() isn't an expression. For the empty list, write '().");
+		}
+		return constant(x);						// Numbers, strings, booleans and vectors are their own values.
+	}
+	let outer = S.line;
+	if (x.line !== 0) {
+		S.line = x.line;
+	}
+	let line = S.line;
+	let n;
+	if (x.car instanceof Sym && x.car.special) {
+		n = compile_special(x.car.name, x, x.cdr);
+	} else {
+		n = call(compile(x.car), compile_each(x.cdr, x));
+		n.src = x;
+	}
+	if (n.line === 0) {
+		n.line = line;
+	}
+	S.line = outer;
+	return n;
+}
+
+// p: what follows the form's name.
+
+function compile_special(name, x, p) {
+
+	switch (name) {
+
+		case "quote":
+			if (!(p instanceof Pair) || p.cdr !== NIL) {
+				malformed(x);
+			}
+			return constant(p.car);
+
+		case "quasiquote":
+			if (!(p instanceof Pair) || p.cdr !== NIL) {
+				malformed(x);
+			}
+			return compile_quasi(p.car, 1);
+
+		case "if": {
+			let parts = compile_each(p, x);
+			if (parts.length < 2 || parts.length > 3) {
+				malformed(x);
+			}
+			return new Node(IF, parts[0], parts[1], parts.length > 2 ? parts[2] : null);
+		}
+
+		case "define": {
+			if (!(p instanceof Pair)) {
+				malformed(x);
+			}
+			if (p.car instanceof Pair) {				// (define (name args...) body...)
+				let sym = check_name(p.car.car, x);
+				return new Node(DEFINE, sym, compile_lambda(sym.name, p.car.cdr, p.cdr, x));
+			}
+			let sym = check_name(p.car, x);
+			if (p.cdr === NIL) {
+				return new Node(DEFINE, sym, constant(VOID));
+			}
+			if (!(p.cdr instanceof Pair) || p.cdr.cdr !== NIL) {
+				malformed(x);
+			}
+			return new Node(DEFINE, sym, named(compile(p.cdr.car), sym));
+		}
+
+		case "set!":
+			if (!(p instanceof Pair) || !(p.cdr instanceof Pair) || p.cdr.cdr !== NIL) {
+				malformed(x);
+			}
+			return new Node(SET, check_name(p.car, x), compile(p.cdr.car));
+
+		case "lambda":
+			if (!(p instanceof Pair)) {
+				malformed(x);
+			}
+			return compile_lambda("", p.car, p.cdr, x);
+
+		case "begin":
+			return seq(compile_each(p, x));
+
+		case "let": {
+			if (!(p instanceof Pair)) {
+				malformed(x);
+			}
+			if (p.car instanceof Sym) {					// A named let: a loop, called like a function.
+				let self = check_name(p.car, x);
+				if (!(p.cdr instanceof Pair)) {
+					malformed(x);
+				}
+				let {names, inits} = compile_bindings(p.cdr.car, x);
+				return call(lambda(names, compile_body(p.cdr.cdr, x), self.name, self), inits);
+			}
+			let {names, inits} = compile_bindings(p.car, x);
+			return call(lambda(names, compile_body(p.cdr, x)), inits);
+		}
+
+		case "let*": {									// One let inside another, so each binding sees those before it.
+			if (!(p instanceof Pair)) {
+				malformed(x);
+			}
+			let {names, inits} = compile_bindings(p.car, x);
+			let n = compile_body(p.cdr, x);
+			for (let i = names.length - 1; i >= 0; i--) {
+				n = call(lambda([names[i]], n), [inits[i]]);
+			}
+			return names.length > 0 ? n : call(lambda([], n), []);
+		}
+
+		case "letrec":
+		case "letrec*": {								// A body that defines each name in turn.
+			if (!(p instanceof Pair)) {
+				malformed(x);
+			}
+			let {names, inits} = compile_bindings(p.car, x);
+			let body = names.map((sym, i) => new Node(DEFINE, sym, inits[i]));
+			body.push(compile_body(p.cdr, x));
+			return call(lambda([], seq(body)), []);
+		}
+
+		case "cond": {									// Built from the last clause back, so a long cond is a chain of ifs.
+			let clauses = [];
+			let c = p;
+			for (; c instanceof Pair; c = c.cdr) {
+				clauses.push(c.car);
+			}
+			if (c !== NIL || clauses.some(clause => !(clause instanceof Pair))) {
+				malformed(x);
+			}
+			let n = null;
+			for (let i = clauses.length - 1; i >= 0; i--) {
+				let test = clauses[i].car;
+				let body = clauses[i].cdr;
+				if (test === S.sym_else) {
+					if (i !== clauses.length - 1) {
+						fail(`In a cond, else has to come last: ${brief(x, 120)}`);
+					}
+					n = compile_body(body, x);
+				} else if (body === NIL) {				// (test): the test's own value, if it's true.
+					n = new Node(OR, [compile(test), n || constant(VOID)]);
+				} else if (body.car === S.sym_arrow) {	// (test => f): f is called with the test's value.
+					if (!(body.cdr instanceof Pair) || body.cdr.cdr !== NIL) {
+						malformed(x);
+					}
+					let held = hidden_name("cond");
+					let ref = () => new Node(REF, held);
+					n = call(lambda([held], new Node(IF, ref(), call(compile(body.cdr.car), [ref()]), n)), [compile(test)]);
+				} else {
+					n = new Node(IF, compile(test), compile_body(body, x), n);
+				}
+			}
+			return n || constant(VOID);
+		}
+
+		case "case": {
+			if (!(p instanceof Pair)) {
+				malformed(x);
+			}
+			let clauses = [];
+			let c = p.cdr;
+			for (; c instanceof Pair; c = c.cdr) {
+				clauses.push(c.car);
+			}
+			if (c !== NIL || clauses.some(clause => !(clause instanceof Pair))) {
+				malformed(x);
+			}
+			let held = hidden_name("case");
+			let n = null;
+			for (let i = clauses.length - 1; i >= 0; i--) {
+				if (clauses[i].car === S.sym_else) {
+					if (i !== clauses.length - 1) {
+						fail(`In a case, else has to come last: ${brief(x, 120)}`);
+					}
+					n = compile_body(clauses[i].cdr, x);
+					continue;
+				}
+				let choices = [];
+				let d = clauses[i].car;
+				for (; d instanceof Pair; d = d.cdr) {
+					choices.push(d.car);
+				}
+				if (d !== NIL) {
+					fail(`In a case, each clause starts with a list of the values it's for, like ((1 2 3) ...): ${brief(clauses[i], 120)}`);
+				}
+				n = new Node(IF, call(constant(CASE_MATCH), [new Node(REF, held), constant(choices)]), compile_body(clauses[i].cdr, x), n);
+			}
+			return call(lambda([held], n || constant(VOID)), [compile(p.car)]);
+		}
+
+		case "and":
+		case "or": {
+			let parts = compile_each(p, x);
+			return parts.length === 0 ? constant(name === "and") : (parts.length === 1 ? parts[0] : new Node(name === "and" ? AND : OR, parts));
+		}
+
+		case "when":
+		case "unless": {
+			if (!(p instanceof Pair)) {
+				malformed(x);
+			}
+			let body = seq(compile_each(p.cdr, x));
+			return name === "when" ? new Node(IF, compile(p.car), body, null) : new Node(IF, compile(p.car), constant(VOID), body);
+		}
+
+		case "do": {									// (do ((name init step)...) (test result...) body...), as a function that calls itself.
+			if (!(p instanceof Pair) || !(p.cdr instanceof Pair) || !(p.cdr.car instanceof Pair)) {
+				malformed(x);
+			}
+			let {names, inits, steps} = compile_bindings(p.car, x, true);
+			let self = hidden_name("do");
+			let body = compile_each(p.cdr.cdr, x);
+			body.push(call(new Node(REF, self), steps));
+			let end = p.cdr.car;
+			return call(lambda(names, new Node(IF, compile(end.car), seq(compile_each(end.cdr, x)), seq(body)), "do", self), inits);
+		}
+
+		case "assert": {
+			let parts = compile_each(p, x);
+			if (parts.length < 1 || parts.length > 2) {
+				malformed(x);
+			}
+			return new Node(IF, parts[0], constant(VOID), call(constant(ASSERT_FAILED), [constant(p.car)].concat(parts.slice(1))));
+		}
+
+		case "import":
+			return constant(VOID);						// Everything is already there, so a program that starts with one still runs.
+
+		default:
+			fail(`"${name}" can't be used here: ${brief(x, 120)}`);
+	}
+}
+
+// `(a ,b ,@c): the list is built by calls to cons, except for the parts with nothing unquoted in
+// them, which stay as they are.
+
+function compile_quasi(x, level) {
+	if (Array.isArray(x)) {
+		let n = compile_quasi(list_from(x), level);
+		return n.op === CONST ? constant(x) : call(constant(TO_VECTOR), [n]);
+	}
+	if (!(x instanceof Pair)) {
+		return constant(x);
+	}
+	if (x.car === S.sym_unquote || x.car === S.sym_quasiquote || (x.car === S.sym_splice && level > 1)) {
+		if (!(x.cdr instanceof Pair) || x.cdr.cdr !== NIL) {
+			malformed(x);
+		}
+		if (x.car === S.sym_unquote && level === 1) {
+			return compile(x.cdr.car);
+		}
+		return quasi_cons(constant(x.car), quasi_cons(compile_quasi(x.cdr.car, level + (x.car === S.sym_quasiquote ? 1 : -1)), constant(NIL)));
+	}
+	let items = [];
+	let p = x;
+	let n;
+	for (;; p = p.cdr) {
+		if (!(p instanceof Pair)) {
+			n = constant(p);
+			break;
+		}
+		if (p.car === S.sym_unquote) {					// A dotted tail: (a . ,b)
+			n = compile_quasi(p, level);
+			break;
+		}
+		items.push(p.car);
+	}
+	for (let i = items.length - 1; i >= 0; i--) {
+		let item = items[i];
+		if (level === 1 && item instanceof Pair && item.car === S.sym_splice) {
+			if (!(item.cdr instanceof Pair) || item.cdr.cdr !== NIL) {
+				malformed(item);
+			}
+			n = call(constant(SPLICE), [compile(item.cdr.car), n]);
+		} else {
+			n = quasi_cons(compile_quasi(item, level), n);
+		}
+	}
+	return n;
+}
+
+function quasi_cons(a, b) {
+	return a.op === CONST && b.op === CONST ? constant(new Pair(a.a, b.a)) : call(constant(CONS), [a, b]);
+}
+
+// ------------------------------------------------------------------------------------------------
+// Evaluating.
+
+// Something waiting for a value: an if for its test, a call for its next argument, and so on.
+
+class Frame {
+	constructor(node, env) {
+		this.node = node;
+		this.env = env;
+		this.i = 0;								// How far along it is: which operand of a call, which node of a sequence.
+		this.fn = null;							// For a call: the function, and the arguments so far.
+		this.vals = null;
+	}
+}
+
+const TAIL = Object.freeze({tail: true});		// From invoke: no value yet, carry on with S.tail_node in S.tail_env.
+
+function push(stack, frame) {
+	stack.push(frame);
+	if (stack.length > LIMITS.depth) {
+		fail(`Calls nested more than ${LIMITS.depth.toLocaleString("en-US")} deep, which is the limit. If the recursion wasn't endless, write the loop as a tail call (a named let or do, carrying the result along in an argument): that can run as long as it likes.`);
+	}
+}
+
+function close(node, env) {
+	if (node.self === null) {
+		return new Lambda(node, env);
+	}
+	let inner = new Env(node.self, [null], env);
+	let f = new Lambda(node, inner);
+	inner.vals[0] = f;
+	return f;
+}
+
+// The environment for a call. Takes the array of arguments as its own.
+
+function bind(f, args) {
+	let node = f.node;
+	let n = node.b ? node.a.length - 1 : node.a.length;
+	if (args.length < n || (args.length > n && !node.b)) {
+		fail(`${node.name || "The function"} takes ${node.b ? "at least " : ""}${n} argument${n === 1 ? "" : "s"}, but was given ${args.length}.`);
+	}
+	if (node.b) {
+		let rest = list_from(args.slice(n));
+		args.length = n;
+		args.push(rest);
+	}
+	return new Env(node.a, args, f.env);
+}
+
+function call_prim(f, args) {
+	if (args.length < f.min || args.length > f.max) {
+		let takes = f.min === f.max ? `${f.min}` : (f.max === Infinity ? `at least ${f.min}` : `${f.min} to ${f.max}`);
+		fail(`${f.name} takes ${takes} argument${takes === "1" ? "" : "s"}, but was given ${args.length}.`);
+	}
+	return f.fn(args);
+}
+
+// Works through a call's operands, the function first, taking the simple ones (names and
+// constants) as it goes. Returns the next one that needs evaluating, or null when all are in.
+
+function next_operand(f) {
+	let node = f.node;
+	let env = f.env;
+	let args = node.b;
+	let i = f.i;
+	if (i === 0) {
+		let fn = node.a;
+		if (fn.op === REF) {
+			f.fn = env.get(fn.a);
+		} else if (fn.op === CONST) {
+			f.fn = fn.a;
+		} else {
+			return fn;
+		}
+		i = 1;
+	}
+	for (; i <= args.length; i++) {
+		let a = args[i - 1];
+		if (a.op === REF) {
+			f.vals.push(env.get(a.a));
+		} else if (a.op === CONST) {
+			f.vals.push(a.a);
+		} else {
+			f.i = i;
+			return a;
+		}
+	}
+	f.i = i;
+	S.steps += args.length;
+	return null;
+}
+
+// Makes a call. A built-in's value comes straight back; for one of the program's own functions,
+// what comes back is TAIL, and exec carries on with its body, which is what makes a tail call cost
+// no depth.
+
+function invoke(fn, args, node) {
+	while (fn === APPLY) {							// (apply f a b '(c d)) is made here too, so it's as good a tail call as any.
+		if (args.length < 2) {
+			fail(`apply takes at least 2 arguments, but was given ${args.length}.`);
+		}
+		fn = args[0];
+		args = args.slice(1, -1).concat(items_of(args[args.length - 1], "apply"));
+	}
+	if (fn instanceof Prim) {
+		return call_prim(fn, args);
+	}
+	if (fn instanceof Lambda) {
+		S.tail_env = bind(fn, args);
+		S.tail_node = fn.node.c;
+		return TAIL;
+	}
+	fail(`${brief(fn)} isn't a function, so it can't be called${node.src ? `: ${brief(node.src, 120)}` : "."}`);
+}
+
+// For built-ins that call a function they were given. This does nest in JavaScript's stack, once
+// for each built-in inside another, so it has a limit of its own.
+
+function apply_fn(f, args) {
+	tick(1);
+	if (f instanceof Prim) {
+		return call_prim(f, args);
+	}
+	if (!(f instanceof Lambda)) {
+		fail(`${brief(f)} isn't a function, so it can't be called.`);
+	}
+	if (++S.callbacks > LIMITS.callbacks) {
+		fail(`Built-in functions that call your functions (map, for-each, sort and the like) were nested more than ${LIMITS.callbacks} deep, which is the limit. Recursion through your own functions can go much deeper.`);
+	}
+	let value = exec(f.node.c, bind(f, args));
+	S.callbacks--;
+	return value;
+}
+
+// Evaluates a node. Two loops take turns: the first works down into the node until something has
+// a value, and the second hands that value up to whatever is waiting for it, which may then need
+// another node evaluated. Frames it pushes sit above those of any exec this one is running inside
+// (see apply_fn), and it returns when its own are all gone.
+
+function exec(node, env) {
+
+	let stack = S.stack;
+	let base = stack.length;
+	let value = VOID;
+
+	for (;;) {
+
+		down: for (;;) {
+			tick(1);
+			if (node.line !== 0) {
+				S.line = node.line;
+			}
+			switch (node.op) {
+				case CONST:
+					value = node.a;
+					break down;
+				case REF:
+					value = env.get(node.a);
+					break down;
+				case LAMBDA:
+					value = close(node, env);
+					break down;
+				case CALL: {
+					let f = new Frame(node, env);
+					f.vals = [];
+					let operand = next_operand(f);
+					if (operand !== null) {
+						push(stack, f);
+						node = operand;
+						continue down;
+					}
+					let result = invoke(f.fn, f.vals, node);
+					if (result !== TAIL) {
+						value = result;
+						break down;
+					}
+					node = S.tail_node;
+					env = S.tail_env;
+					continue down;
+				}
+				case IF:
+					push(stack, new Frame(node, env));
+					node = node.a;
+					continue down;
+				case DEFINE:
+				case SET:
+					push(stack, new Frame(node, env));
+					node = node.b;
+					continue down;
+				default: {								// SEQ, AND, OR
+					let f = new Frame(node, env);
+					f.i = 1;
+					push(stack, f);
+					node = node.a[0];
+					continue down;
+				}
+			}
+		}
+
+		up: for (;;) {
+			if (stack.length === base) {
+				return value;
+			}
+			let f = stack[stack.length - 1];
+			switch (f.node.op) {
+				case IF:
+					stack.pop();
+					env = f.env;
+					if (value !== false) {
+						node = f.node.b;
+						break up;
+					}
+					if (f.node.c !== null) {
+						node = f.node.c;
+						break up;
+					}
+					value = VOID;
+					continue up;
+				case DEFINE:
+					stack.pop();
+					f.env.define(f.node.a, value);
+					value = VOID;
+					continue up;
+				case SET:
+					stack.pop();
+					f.env.set(f.node.a, value);
+					value = VOID;
+					continue up;
+				case AND:
+				case OR:
+					if ((value === false) === (f.node.op === AND)) {	// Settled: and has met a false, or has met a true.
+						stack.pop();
+						continue up;
+					}
+					// Falls through: on to the next one.
+				case SEQ:
+					env = f.env;
+					node = f.node.a[f.i++];
+					if (f.i === f.node.a.length) {
+						stack.pop();						// The last one takes this frame's place: a tail call, if it's a call.
+					}
+					break up;
+				case CALL: {
+					if (f.i === 0) {
+						f.fn = value;
+					} else {
+						f.vals.push(value);
+					}
+					f.i++;
+					S.line = f.node.line;
+					let operand = next_operand(f);
+					if (operand !== null) {
+						node = operand;
+						env = f.env;
+						break up;
+					}
+					stack.pop();
+					let result = invoke(f.fn, f.vals, f.node);
+					if (result !== TAIL) {
+						value = result;
+						continue up;
+					}
+					node = S.tail_node;
+					env = S.tail_env;
+					break up;
+				}
+			}
+		}
+	}
+}
+
+// ------------------------------------------------------------------------------------------------
+// Built-in functions. Each takes its arguments as one array (never spread, so no number of them
+// can overflow anything), checks what it was given, and charges a step for each item it handles.
+
+const PRIMS = new Map();
+
+// What the compiler calls on: these can't be reached or redefined by name.
+
+const CONS = new Prim("cons", 2, 2, (a) => new Pair(a[0], a[1]));
+const SPLICE = new Prim(",@", 2, 2, (a) => list_from(items_of(a[0], ",@"), a[1]));
+const TO_VECTOR = new Prim("vector", 1, 1, (a) => items_of(a[0], "vector"));
+const CASE_MATCH = new Prim("case", 2, 2, (a) => {
+	tick(a[1].length);
+	return a[1].includes(a[0]);
+});
+const ASSERT_FAILED = new Prim("assert", 1, 2, (a) => fail(`Assertion failed${a.length > 1 ? ` (${show(a[1], false, 200).text})` : ""}: ${brief(a[0], 200)}`));
+
+function def(names, min, max, fn) {
+	for (let name of names.split(" ")) {
+		PRIMS.set(name, new Prim(name, min, max, fn));
+	}
+}
+
+function need_string(who, x) {
+	if (typeof x !== "string") {
+		wrong(who, "a string", x);
+	}
+	return x;
+}
+
+function need_fn(who, x) {
+	if (!(x instanceof Lambda) && !(x instanceof Prim)) {
+		wrong(who, "a function", x);
+	}
+	return x;
+}
+
+function need_vector(who, x) {
+	if (!Array.isArray(x)) {
+		wrong(who, "a vector", x);
+	}
+	return x;
+}
+
+function need_hash(who, x) {
+	if (!(x instanceof Hash)) {
+		wrong(who, "a hash table", x);
+	}
+	return x;
+}
+
+function need_pair(who, x) {
+	if (!(x instanceof Pair)) {
+		wrong(who, x === NIL ? "a list with something in it" : "a pair", x);
+	}
+	return x;
+}
+
+// A whole number from min to max, for a count or a position.
+
+function need_index(who, x, min, max, what = "a whole number") {
+	if (!Number.isInteger(x) || x < min || x > max) {
+		fail(max < min
+			? `${who} was given ${brief(x)}, but there's nothing there to index.`
+			: `${who} needs ${what} from ${min} to ${max}, but was given ${brief(x)}.`);
+	}
+	return x;
+}
+
+function check_length(n) {
+	if (n > LIMITS.string) {
+		fail(`A string grew past ${LIMITS.string.toLocaleString("en-US")} characters, which is the limit.`);
+	}
+}
+
+function new_string(s) {
+	check_length(s.length);
+	tick(s.length >> 3);
+	return s;
+}
+
+function join(parts, sep = "") {				// Checked before joining, so nothing over the limit is ever built.
+	let n = Math.max(0, parts.length - 1) * sep.length;
+	for (let s of parts) {
+		n += s.length;
+	}
+	check_length(n);
+	return new_string(parts.join(sep));
+}
+
+function new_vector_size(who, n) {
+	if (!Number.isInteger(n) || n < 0 || n > LIMITS.vector) {
+		fail(`${who} needs a size from 0 to ${LIMITS.vector.toLocaleString("en-US")}, but was given ${brief(n)}.`);
+	}
+	tick(n);
+	return n;
+}
+
+function display_text(v) {
+	return typeof v === "string" ? v : show(v, false, LIMITS.string + 1).text;
+}
+
+// Numbers.
+
+function fold_numbers(name, op, unit) {
+	def(name, 0, Infinity, (a) => {
+		if (a.length === 0) {
+			return unit;
+		}
+		if (a.length === 1) {
+			return name === "-" ? arith("-", 0, a[0]) : arith(op, unit, a[0]);
+		}
+		let r = a[0];
+		for (let i = 1; i < a.length; i++) {
+			r = arith(op, r, a[i]);
+		}
+		return r;
+	});
+}
+
+fold_numbers("+", "+", 0);
+fold_numbers("*", "*", 1);
+fold_numbers("-", "-", 0);
+
+def("/", 1, Infinity, (a) => {
+	if (a.length === 1) {
+		return divide(1, a[0]);
+	}
+	let r = a[0];
+	for (let i = 1; i < a.length; i++) {
+		r = divide(r, a[i]);
+	}
+	return r;
+});
+
+for (let [name, test] of [["=", (x, y) => x == y], ["<", (x, y) => x < y], [">", (x, y) => x > y], ["<=", (x, y) => x <= y], [">=", (x, y) => x >= y]]) {
+	def(name, 1, Infinity, (a) => {
+		for (let x of a) {
+			if (!is_number(x)) {
+				wrong(name, "numbers", x);
+			}
+		}
+		for (let i = 0; i + 1 < a.length; i++) {
+			if (!test(a[i], a[i + 1])) {
+				return false;
+			}
+		}
+		return true;
+	});
+}
+
+def("quotient", 2, 2, (a) => int_op("quotient", a[0], a[1]));
+def("remainder", 2, 2, (a) => int_op("remainder", a[0], a[1]));
+def("modulo mod", 2, 2, (a) => int_op("modulo", a[0], a[1]));
+def("expt", 2, 2, (a) => expt(a[0], a[1]));
+def("expt-mod", 3, 3, (a) => expt_mod(a[0], a[1], a[2]));
+def("sqrt", 1, 1, (a) => square_root(a[0]));
+def("isqrt", 1, 1, (a) => isqrt(a[0]));
+def("square", 1, 1, (a) => arith("*", a[0], a[0]));
+def("gcd", 0, Infinity, (a) => a.reduce((x, y) => gcd(x, y), 0));
+def("lcm", 0, Infinity, (a) => a.reduce((x, y) => {
+	let g = gcd(x, y);
+	let m = g == 0 ? 0 : int_op("quotient", arith("*", x, y), g);
+	return m < 0 ? arith("-", 0, m) : m;
+}, 1));
+
+def("abs", 1, 1, (a) => {
+	if (!is_number(a[0])) {
+		wrong("abs", "a number", a[0]);
+	}
+	return a[0] < 0 ? arith("-", 0, a[0]) : a[0];
+});
+
+for (let [name, pick] of [["min", (x, y) => x < y], ["max", (x, y) => x > y]]) {
+	def(name, 1, Infinity, (a) => {
+		let best = a[0];
+		for (let x of a) {
+			if (!is_number(x)) {
+				wrong(name, "numbers", x);
+			}
+			if (pick(x, best)) {
+				best = x;
+			}
+		}
+		return best;
+	});
+}
+
+for (let [names, fn] of [["floor", Math.floor], ["ceiling", Math.ceil], ["truncate", Math.trunc], ["round", round_even]]) {
+	def(names, 1, 1, (a) => {
+		if (!is_number(a[0])) {
+			wrong(names, "a number", a[0]);
+		}
+		return typeof a[0] === "bigint" ? a[0] : fn(a[0]) + 0;
+	});
+}
+
+function math_fn(name, fn, min = 1, max = 1) {
+	def(name, min, max, (a) => {
+		for (let x of a) {
+			if (!is_number(x)) {
+				wrong(name, "a number", x);
+			}
+		}
+		return fn(...a.map(Number));
+	});
+}
+
+math_fn("exp", Math.exp);
+math_fn("log", (x, base) => base === undefined ? Math.log(x) : Math.log(x) / Math.log(base), 1, 2);
+math_fn("sin", Math.sin);
+math_fn("cos", Math.cos);
+math_fn("tan", Math.tan);
+math_fn("asin", Math.asin);
+math_fn("acos", Math.acos);
+math_fn("atan", (y, x) => x === undefined ? Math.atan(y) : Math.atan2(y, x), 1, 2);
+math_fn("exact->inexact inexact", (x) => x);
+
+def("exact inexact->exact", 1, 1, (a) => {
+	let x = a[0];
+	if (typeof x === "bigint" || Number.isSafeInteger(x)) {
+		return x;
+	}
+	if (!Number.isInteger(x)) {
+		wrong("exact", "a whole number (there are no fractions here; round it first)", x);
+	}
+	return norm(BigInt(x));
+});
+
+def("number?", 1, 1, (a) => is_number(a[0]));
+def("real? rational?", 1, 1, (a) => is_number(a[0]));
+def("integer?", 1, 1, (a) => is_integer(a[0]));
+def("exact?", 1, 1, (a) => is_exact(a[0]));
+def("inexact?", 1, 1, (a) => is_number(a[0]) && !is_exact(a[0]));
+def("nan?", 1, 1, (a) => Number.isNaN(a[0]));
+
+for (let [name, test, want] of [
+	["zero?", (x) => x == 0, "a number"], ["positive?", (x) => x > 0, "a number"], ["negative?", (x) => x < 0, "a number"],
+	["even?", (x) => typeof x === "bigint" ? x % 2n === 0n : x % 2 === 0, "a whole number"],
+	["odd?", (x) => typeof x === "bigint" ? x % 2n !== 0n : x % 2 !== 0, "a whole number"],
+]) {
+	def(name, 1, 1, (a) => {
+		if (want === "a number" ? !is_number(a[0]) : !is_integer(a[0])) {
+			wrong(name, want, a[0]);
+		}
+		return test(a[0]);
+	});
+}
+
+def("number->string", 1, 2, (a) => {
+	if (!is_number(a[0])) {
+		wrong("number->string", "a number", a[0]);
+	}
+	let radix = a.length > 1 ? need_radix("number->string", a[1]) : 10;
+	if (radix === 10) {
+		return fmt_num(a[0]);
+	}
+	if (!is_exact(a[0])) {
+		wrong("number->string", "an exact whole number, for a base other than 10", a[0]);
+	}
+	let h = hex_len(a[0]);
+	tick((h * h) >> 12);
+	return a[0].toString(radix);
+});
+
+def("string->number", 1, 2, (a) => {
+	let text = need_string("string->number", a[0]);
+	let radix = a.length > 1 ? need_radix("string->number", a[1]) : 10;
+	tick((text.length ** 2) >> 12);
+	let n = radix === 10 ? parse_number(text) : parse_radix(text, radix);
+	return n === null ? false : n;
+});
+
+def("random", 0, 1, (a) => {								// crypto.randomInt takes a range of up to 2^48 - 1.
+	tick(2);
+	if (a.length === 0) {
+		return S.random_int(0, 2 ** 47) / 2 ** 47;
+	}
+	if (!Number.isInteger(a[0]) || a[0] < 1 || a[0] > 2 ** 47) {
+		fail(`random needs a whole number from 1 to 2^47, but was given ${brief(a[0])}: (random 6) gives 0 to 5, and (random) gives a number from 0 up to 1.`);
+	}
+	return S.random_int(0, a[0]);
+});
+
+// Booleans, symbols and comparing.
+
+def("not", 1, 1, (a) => a[0] === false);
+def("eq? eqv?", 2, 2, (a) => a[0] === a[1]);
+def("equal?", 2, 2, (a) => is_equal(a[0], a[1]));
+def("boolean?", 1, 1, (a) => typeof a[0] === "boolean");
+def("symbol?", 1, 1, (a) => a[0] instanceof Sym);
+def("procedure?", 1, 1, (a) => a[0] instanceof Lambda || a[0] instanceof Prim);
+def("void", 0, Infinity, () => VOID);
+def("identity", 1, 1, (a) => a[0]);
+def("symbol->string", 1, 1, (a) => a[0] instanceof Sym ? a[0].name : wrong("symbol->string", "a symbol", a[0]));
+def("string->symbol", 1, 1, (a) => intern(need_string("string->symbol", a[0])));
+
+// Pairs and lists.
+
+def("cons", 2, 2, (a) => new Pair(a[0], a[1]));
+def("car first", 1, 1, (a) => need_pair("car", a[0]).car);
+def("cdr rest", 1, 1, (a) => need_pair("cdr", a[0]).cdr);
+
+for (let path of ["aa", "ad", "da", "dd", "aaa", "aad", "ada", "add", "daa", "dad", "dda", "ddd", "addd", "dddd"]) {
+	let name = `c${path}r`;
+	def(name, 1, 1, (a) => {
+		let v = a[0];
+		for (let i = path.length - 1; i >= 0; i--) {
+			v = path[i] === "a" ? need_pair(name, v).car : need_pair(name, v).cdr;
+		}
+		return v;
+	});
+}
+
+def("list", 0, Infinity, (a) => list_from(a));
+def("pair?", 1, 1, (a) => a[0] instanceof Pair);
+def("null? empty?", 1, 1, (a) => a[0] === NIL);
+
+def("list?", 1, 1, (a) => {
+	let p = a[0];
+	let n = 0;
+	for (; p instanceof Pair; p = p.cdr) {
+		n++;
+	}
+	tick(n);
+	return p === NIL;
+});
+
+def("length", 1, 1, (a) => items_of(a[0], "length").length);
+def("reverse", 1, 1, (a) => list_from(items_of(a[0], "reverse").reverse()));
+def("list-copy", 1, 1, (a) => list_from(items_of(a[0], "list-copy")));
+def("last", 1, 1, (a) => {
+	let items = items_of(need_pair("last", a[0]), "last");
+	return items[items.length - 1];
+});
+
+def("append", 0, Infinity, (a) => {
+	if (a.length === 0) {
+		return NIL;
+	}
+	let result = a[a.length - 1];					// The last one is shared, not copied.
+	for (let i = a.length - 2; i >= 0; i--) {
+		result = list_from(items_of(a[i], "append"), result);
+	}
+	return result;
+});
+
+function drop(who, list, n) {
+	let p = list;
+	for (let i = 0; i < n; i++) {
+		if (!(p instanceof Pair)) {
+			fail(`${who} was asked for position ${n}, but the list has only ${i} item${i === 1 ? "" : "s"}.`);
+		}
+		p = p.cdr;
+	}
+	tick(n);
+	return p;
+}
+
+def("list-tail drop", 2, 2, (a) => drop("list-tail", a[0], need_index("list-tail", a[1], 0, Number.MAX_SAFE_INTEGER)));
+def("list-ref", 2, 2, (a) => {
+	let p = drop("list-ref", a[0], need_index("list-ref", a[1], 0, Number.MAX_SAFE_INTEGER));
+	return p instanceof Pair ? p.car : fail(`list-ref was asked for position ${a[1]}, but the list has only ${a[1]} item${a[1] === 1 ? "" : "s"} (the first is position 0).`);
+});
+def("second", 1, 1, (a) => need_pair("second", drop("second", a[0], 1)).car);
+def("third", 1, 1, (a) => need_pair("third", drop("third", a[0], 2)).car);
+
+def("take", 2, 2, (a) => {
+	let n = need_index("take", a[1], 0, Number.MAX_SAFE_INTEGER);
+	let items = [];
+	let p = a[0];
+	for (let i = 0; i < n; i++, p = p.cdr) {
+		if (!(p instanceof Pair)) {
+			fail(`take was asked for ${n} items, but the list has only ${i}.`);
+		}
+		items.push(p.car);
+	}
+	tick(n);
+	return list_from(items);
+});
+
+for (let [name, same] of [["memq memv", (x, y) => x === y], ["member", is_equal]]) {
+	def(name, 2, 2, (a) => {
+		for (let p = a[1]; p instanceof Pair; p = p.cdr) {
+			tick(1);
+			if (same(a[0], p.car)) {
+				return p;
+			}
+		}
+		return false;
+	});
+}
+
+for (let [name, same] of [["assq assv", (x, y) => x === y], ["assoc", is_equal]]) {
+	def(name, 2, 2, (a) => {
+		for (let p = a[1]; p instanceof Pair; p = p.cdr) {
+			tick(1);
+			if (p.car instanceof Pair && same(a[0], p.car.car)) {
+				return p.car;
+			}
+		}
+		return false;
+	});
+}
+
+// The lists a function is to go along together, as arrays, cut to the shortest.
+
+function columns(who, lists) {
+	let cols = lists.map(l => Array.isArray(l) ? l : items_of(l, who));
+	let n = cols[0].length;
+	for (let c of cols) {
+		n = Math.min(n, c.length);
+	}
+	return {cols, n};
+}
+
+def("map", 2, Infinity, (a) => {
+	let f = need_fn("map", a[0]);
+	let {cols, n} = columns("map", a.slice(1));
+	let out = [];
+	for (let i = 0; i < n; i++) {
+		out.push(apply_fn(f, cols.map(c => c[i])));
+	}
+	return list_from(out);
+});
+
+def("for-each", 2, Infinity, (a) => {
+	let f = need_fn("for-each", a[0]);
+	let {cols, n} = columns("for-each", a.slice(1));
+	for (let i = 0; i < n; i++) {
+		apply_fn(f, cols.map(c => c[i]));
+	}
+	return VOID;
+});
+
+def("append-map", 2, 2, (a) => {
+	let f = need_fn("append-map", a[0]);
+	let out = [];
+	for (let x of items_of(a[1], "append-map")) {
+		for (let y of items_of(apply_fn(f, [x]), "append-map")) {
+			out.push(y);
+		}
+	}
+	return list_from(out);
+});
+
+def("filter", 2, 2, (a) => {
+	let f = need_fn("filter", a[0]);
+	return list_from(items_of(a[1], "filter").filter(x => apply_fn(f, [x]) !== false));
+});
+
+def("remove", 2, 2, (a) => {
+	let f = need_fn("remove", a[0]);
+	return list_from(items_of(a[1], "remove").filter(x => apply_fn(f, [x]) === false));
+});
+
+def("delete", 2, 2, (a) => list_from(items_of(a[1], "delete").filter(x => !is_equal(a[0], x))));
+
+def("delete-duplicates", 1, 1, (a) => {
+	let seen = new Hash();
+	let out = [];
+	for (let x of items_of(a[0], "delete-duplicates")) {
+		let key = hash_key(x);
+		if (!seen.map.has(key)) {
+			seen.map.set(key, true);
+			out.push(x);
+		}
+	}
+	return list_from(out);
+});
+
+// fold and fold-right call (f item so-far); fold-left and reduce call (f so-far item).
+
+def("fold foldl", 3, 3, (a) => {
+	let f = need_fn("fold", a[0]);
+	let acc = a[1];
+	for (let x of items_of(a[2], "fold")) {
+		acc = apply_fn(f, [x, acc]);
+	}
+	return acc;
+});
+
+def("fold-right foldr", 3, 3, (a) => {
+	let f = need_fn("fold-right", a[0]);
+	let acc = a[1];
+	let items = items_of(a[2], "fold-right");
+	for (let i = items.length - 1; i >= 0; i--) {
+		acc = apply_fn(f, [items[i], acc]);
+	}
+	return acc;
+});
+
+def("fold-left reduce", 3, 3, (a) => {
+	let f = need_fn("fold-left", a[0]);
+	let acc = a[1];
+	for (let x of items_of(a[2], "fold-left")) {
+		acc = apply_fn(f, [acc, x]);
+	}
+	return acc;
+});
+
+def("apply", 2, Infinity, (a) => {						// Reached only when apply is itself handed to a built-in: see invoke.
+	let f = need_fn("apply", a[0]);
+	return apply_fn(f, a.slice(1, -1).concat(items_of(a[a.length - 1], "apply")));
+});
+
+const APPLY = PRIMS.get("apply");
+
+def("any", 2, 2, (a) => {
+	let f = need_fn("any", a[0]);
+	for (let x of items_of(a[1], "any")) {
+		let v = apply_fn(f, [x]);
+		if (v !== false) {
+			return v;
+		}
+	}
+	return false;
+});
+
+def("every", 2, 2, (a) => {
+	let f = need_fn("every", a[0]);
+	let v = true;
+	for (let x of items_of(a[1], "every")) {
+		v = apply_fn(f, [x]);
+		if (v === false) {
+			return false;
+		}
+	}
+	return v;
+});
+
+def("count", 2, 2, (a) => {
+	let f = need_fn("count", a[0]);
+	return items_of(a[1], "count").filter(x => apply_fn(f, [x]) !== false).length;
+});
+
+def("find", 2, 2, (a) => {
+	let f = need_fn("find", a[0]);
+	for (let x of items_of(a[1], "find")) {
+		if (apply_fn(f, [x]) !== false) {
+			return x;
+		}
+	}
+	return false;
+});
+
+def("list-index", 2, 2, (a) => {
+	let f = need_fn("list-index", a[0]);
+	let i = items_of(a[1], "list-index").findIndex(x => apply_fn(f, [x]) !== false);
+	return i < 0 ? false : i;
+});
+
+// (range n) is 0 to n-1; (range a b) is a to b-1; (range a b step) goes by step.
+
+function number_run(who, start, count, step) {
+	if (!Number.isInteger(count) || count < 0 || count > LIMITS.vector * 10) {
+		fail(`${who} would make ${brief(count)} numbers; it can make from 0 to ${(LIMITS.vector * 10).toLocaleString("en-US")}.`);
+	}
+	tick(count);
+	let out = [];
+	for (let i = 0; i < count; i++) {
+		out.push(start + i * step);
+	}
+	return list_from(out);
+}
+
+def("range", 1, 3, (a) => {
+	for (let x of a) {
+		if (typeof x !== "number") {
+			wrong("range", "numbers", x);
+		}
+	}
+	let [start, end] = a.length === 1 ? [0, a[0]] : [a[0], a[1]];
+	let step = a.length === 3 ? a[2] : 1;
+	if (step === 0) {
+		fail("range needs a step other than 0.");
+	}
+	return number_run("range", start, Math.max(0, Math.ceil((end - start) / step)), step);
+});
+
+def("iota", 1, 3, (a) => {
+	for (let x of a) {
+		if (typeof x !== "number") {
+			wrong("iota", "numbers", x);
+		}
+	}
+	return number_run("iota", a.length > 1 ? a[1] : 0, a[0], a.length > 2 ? a[2] : 1);
+});
+
+// Stable, and written here so that a comparison that contradicts itself can't upset it.
+
+function merge_sort(items, less) {
+	let n = items.length;
+	let src = items.slice();
+	let dst = new Array(n);
+	for (let width = 1; width < n; width *= 2) {
+		for (let lo = 0; lo < n; lo += 2 * width) {
+			let mid = Math.min(lo + width, n);
+			let hi = Math.min(lo + 2 * width, n);
+			let i = lo;
+			let j = mid;
+			let k = lo;
+			while (i < mid && j < hi) {
+				dst[k++] = less(src[j], src[i]) ? src[j++] : src[i++];
+			}
+			while (i < mid) {
+				dst[k++] = src[i++];
+			}
+			while (j < hi) {
+				dst[k++] = src[j++];
+			}
+		}
+		[src, dst] = [dst, src];
+	}
+	return src;
+}
+
+function default_less(x, y) {
+	tick(1);
+	if ((is_number(x) && is_number(y)) || (typeof x === "string" && typeof y === "string")) {
+		return x < y;
+	}
+	fail(`sort can order numbers or strings by itself; for ${brief(x, 30)} and ${brief(y, 30)}, give it a function that says which comes first: (sort items less?).`);
+}
+
+def("sort list-sort", 1, 2, (a) => {
+	let [seq, f] = a.length === 2 && (a[0] instanceof Lambda || a[0] instanceof Prim) ? [a[1], a[0]] : [a[0], a[1]];
+	let less = f === undefined ? default_less : (need_fn("sort", f), (x, y) => apply_fn(f, [x, y]) !== false);
+	if (Array.isArray(seq)) {
+		tick(seq.length);
+		return merge_sort(seq, less);
+	}
+	return list_from(merge_sort(items_of(seq, "sort"), less));
+});
+
+def("shuffle", 1, 1, (a) => {
+	let items = items_of(a[0], "shuffle");
+	tick(items.length * 2);
+	for (let i = items.length - 1; i > 0; i--) {				// Fisher-Yates.
+		let j = S.random_int(0, i + 1);
+		[items[i], items[j]] = [items[j], items[i]];
+	}
+	return list_from(items);
+});
+
+// Vectors.
+
+def("vector", 0, Infinity, (a) => a.slice(0, new_vector_size("vector", a.length)));
+def("make-vector", 1, 2, (a) => new Array(new_vector_size("make-vector", a[0])).fill(a.length > 1 ? a[1] : 0));
+def("vector?", 1, 1, (a) => Array.isArray(a[0]));
+def("vector-length", 1, 1, (a) => need_vector("vector-length", a[0]).length);
+def("vector-ref", 2, 2, (a) => need_vector("vector-ref", a[0])[need_index("vector-ref", a[1], 0, a[0].length - 1, "a position")]);
+def("vector-set!", 3, 3, (a) => {
+	need_vector("vector-set!", a[0])[need_index("vector-set!", a[1], 0, a[0].length - 1, "a position")] = a[2];
+	return VOID;
+});
+def("vector-fill!", 2, 2, (a) => {
+	tick(need_vector("vector-fill!", a[0]).length);
+	a[0].fill(a[1]);
+	return VOID;
+});
+def("vector->list", 1, 1, (a) => {
+	tick(need_vector("vector->list", a[0]).length);
+	return list_from(a[0]);
+});
+def("list->vector", 1, 1, (a) => {
+	let items = items_of(a[0], "list->vector");
+	new_vector_size("list->vector", items.length);
+	return items;
+});
+def("vector-copy", 1, 3, (a) => {
+	let v = need_vector("vector-copy", a[0]);
+	let start = a.length > 1 ? need_index("vector-copy", a[1], 0, v.length) : 0;
+	let end = a.length > 2 ? need_index("vector-copy", a[2], start, v.length) : v.length;
+	tick(end - start);
+	return v.slice(start, end);
+});
+def("vector-map", 2, 2, (a) => {
+	let f = need_fn("vector-map", a[0]);
+	let v = need_vector("vector-map", a[1]).slice();
+	tick(v.length);
+	return v.map(x => apply_fn(f, [x]));
+});
+def("vector-for-each", 2, 2, (a) => {
+	let f = need_fn("vector-for-each", a[0]);
+	for (let x of need_vector("vector-for-each", a[1]).slice()) {
+		apply_fn(f, [x]);
+	}
+	return VOID;
+});
+
+// Strings. Positions and lengths count UTF-16 units, as JavaScript does, so they cost nothing to
+// find; string->list and string-for-each go by whole characters.
+
+function is_char(x) {
+	return typeof x === "string" && (x.length === 1 || (x.length === 2 && x.codePointAt(0) > 0xffff));
+}
+
+function need_char(who, x) {
+	if (!is_char(x)) {
+		wrong(who, "a single character", x);
+	}
+	return x;
+}
+
+def("string?", 1, 1, (a) => typeof a[0] === "string");
+def("char?", 1, 1, (a) => is_char(a[0]));
+def("string-length", 1, 1, (a) => need_string("string-length", a[0]).length);
+def("string-ref", 2, 2, (a) => {
+	let s = need_string("string-ref", a[0]);
+	return String.fromCodePoint(s.codePointAt(need_index("string-ref", a[1], 0, s.length - 1, "a position")));
+});
+def("substring", 2, 3, (a) => {
+	let s = need_string("substring", a[0]);
+	let start = need_index("substring", a[1], 0, s.length, "a start");
+	let end = a.length > 2 ? need_index("substring", a[2], start, s.length, "an end") : s.length;
+	return new_string(s.slice(start, end));
+});
+def("string-append", 0, Infinity, (a) => join(a.map(s => need_string("string-append", s))));
+def("string", 0, Infinity, (a) => {						// Anything, joined as display would show it: (string "n = " 5).
+	return join(a.map(display_text));
+});
+def("make-string", 1, 2, (a) => {
+	let ch = a.length > 1 ? need_char("make-string", a[1]) : " ";
+	let n = need_index("make-string", a[0], 0, Math.floor(LIMITS.string / ch.length), "a length");
+	return new_string(ch.repeat(n));
+});
+def("string-copy", 1, 1, (a) => need_string("string-copy", a[0]));
+def("string-upcase char-upcase", 1, 1, (a) => new_string(need_string("string-upcase", a[0]).toUpperCase()));
+def("string-downcase char-downcase", 1, 1, (a) => new_string(need_string("string-downcase", a[0]).toLowerCase()));
+def("string-trim", 1, 1, (a) => new_string(need_string("string-trim", a[0]).trim()));
+def("string-reverse", 1, 1, (a) => new_string([...need_string("string-reverse", a[0])].reverse().join("")));
+
+for (let [suffix, test] of [["=?", (x, y) => x === y], ["<?", (x, y) => x < y], [">?", (x, y) => x > y], ["<=?", (x, y) => x <= y], [">=?", (x, y) => x >= y]]) {
+	for (let [prefix, fold] of [["", false], ["-ci", true]]) {
+		let name = `string${prefix}${suffix}`;
+		def(`${name} char${prefix}${suffix}`, 1, Infinity, (a) => {
+			let items = a.map(s => {
+				tick(need_string(name, s).length >> 3);
+				return fold ? s.toLowerCase() : s;
+			});
+			for (let i = 0; i + 1 < items.length; i++) {
+				if (!test(items[i], items[i + 1])) {
+					return false;
+				}
+			}
+			return true;
+		});
+	}
+}
+
+def("string->list", 1, 1, (a) => {
+	let chars = [...need_string("string->list", a[0])];
+	tick(chars.length);
+	return list_from(chars);
+});
+def("list->string", 1, 1, (a) => {
+	return join(items_of(a[0], "list->string").map(s => need_string("list->string", s)));
+});
+def("string-for-each", 2, 2, (a) => {
+	let f = need_fn("string-for-each", a[0]);
+	for (let c of need_string("string-for-each", a[1])) {
+		apply_fn(f, [c]);
+	}
+	return VOID;
+});
+def("string-index", 2, 2, (a) => {
+	let s = need_string("string-index", a[0]);
+	tick(s.length >> 3);
+	let i = s.indexOf(need_string("string-index", a[1]));
+	return i < 0 ? false : i;
+});
+def("string-contains string-search-forward", 2, 2, (a) => {
+	let s = need_string("string-contains", a[0]);
+	tick(s.length >> 3);
+	let i = s.indexOf(need_string("string-contains", a[1]));
+	return i < 0 ? false : i;
+});
+def("string-prefix?", 2, 2, (a) => need_string("string-prefix?", a[1]).startsWith(need_string("string-prefix?", a[0])));
+def("string-suffix?", 2, 2, (a) => need_string("string-suffix?", a[1]).endsWith(need_string("string-suffix?", a[0])));
+def("string-split", 1, 2, (a) => {
+	let s = need_string("string-split", a[0]);
+	let parts;
+	if (a.length === 1) {
+		parts = s.trim() === "" ? [] : s.trim().split(/\s+/);
+	} else {
+		let sep = need_string("string-split", a[1]);
+		parts = sep === "" ? [...s] : s.split(sep);
+	}
+	tick(parts.length + (s.length >> 3));
+	return list_from(parts);
+});
+def("string-join", 1, 2, (a) => {
+	let sep = a.length > 1 ? need_string("string-join", a[1]) : " ";
+	return join(items_of(a[0], "string-join").map(s => need_string("string-join", s)), sep);
+});
+def("string-replace", 3, 3, (a) => {
+	let s = need_string("string-replace", a[0]);
+	let from = need_string("string-replace", a[1]);
+	let to = need_string("string-replace", a[2]);
+	if (from === "") {
+		fail("string-replace needs something to look for: its second argument was the empty string.");
+	}
+	let parts = s.split(from);
+	tick(parts.length);
+	return join(parts, to);
+});
+for (let [name, left] of [["string-pad-left", true], ["string-pad-right", false]]) {
+	def(name, 2, 3, (a) => {
+		let s = typeof a[0] === "string" ? a[0] : display_text(a[0]);
+		let n = need_index(name, a[1], 0, LIMITS.string, "a width");
+		let ch = a.length > 2 ? need_char(name, a[2]) : " ";
+		return new_string(left ? s.padStart(n, ch) : s.padEnd(n, ch));
+	});
+}
+def("char->integer", 1, 1, (a) => need_char("char->integer", a[0]).codePointAt(0));
+def("integer->char", 1, 1, (a) => valid_code_point(a[0]) ? String.fromCodePoint(a[0]) : wrong("integer->char", "a character's number", a[0]));
+for (let [name, re] of [["char-alphabetic?", /^\p{L}$/u], ["char-numeric?", /^\p{Nd}$/u], ["char-whitespace?", /^\s$/u], ["char-upper-case?", /^\p{Lu}$/u], ["char-lower-case?", /^\p{Ll}$/u]]) {
+	def(name, 1, 1, (a) => re.test(need_char(name, a[0])));
+}
+
+// Hash tables, under Racket's names and SRFI 69's.
+
+def("make-hash make-hash-table make-equal-hashtable", 0, 0, () => new Hash());
+def("hash? hash-table?", 1, 1, (a) => a[0] instanceof Hash);
+def("hash-set! hash-table-set!", 3, 3, (a) => {
+	need_hash("hash-set!", a[0]).map.set(hash_key(a[1]), [a[1], a[2]]);
+	return VOID;
+});
+
+// With no entry: the default, or what the default gives if it's a function of no arguments.
+
+function hash_default(who, a, at) {
+	if (a.length <= at) {
+		fail(`${who}: there's no entry for ${brief(a[1])}. Give a default as a last argument to get that back instead.`);
+	}
+	return a[at] instanceof Lambda && a[at].node.a.length === 0 ? apply_fn(a[at], []) : a[at];
+}
+
+def("hash-ref hash-table-ref hash-table-ref/default", 2, 3, (a) => {
+	let entry = need_hash("hash-ref", a[0]).map.get(hash_key(a[1]));
+	return entry ? entry[1] : hash_default("hash-ref", a, 2);
+});
+def("hash-update! hash-table-update! hash-table-update!/default", 3, 4, (a) => {
+	let h = need_hash("hash-update!", a[0]);
+	let f = need_fn("hash-update!", a[2]);
+	let key = hash_key(a[1]);
+	let entry = h.map.get(key);
+	h.map.set(key, [a[1], apply_fn(f, [entry ? entry[1] : hash_default("hash-update!", a, 3)])]);
+	return VOID;
+});
+def("hash-has-key? hash-table-exists? hash-table-contains?", 2, 2, (a) => need_hash("hash-has-key?", a[0]).map.has(hash_key(a[1])));
+def("hash-remove! hash-table-delete!", 2, 2, (a) => {
+	need_hash("hash-remove!", a[0]).map.delete(hash_key(a[1]));
+	return VOID;
+});
+def("hash-clear! hash-table-clear!", 1, 1, (a) => {
+	need_hash("hash-clear!", a[0]).map.clear();
+	return VOID;
+});
+def("hash-count hash-table-count hash-table-size", 1, 1, (a) => need_hash("hash-count", a[0]).map.size);
+
+function hash_entries(who, h) {
+	let entries = [...need_hash(who, h).map.values()];
+	tick(entries.length);
+	return entries;
+}
+
+def("hash-keys hash-table-keys", 1, 1, (a) => list_from(hash_entries("hash-keys", a[0]).map(e => e[0])));
+def("hash-values hash-table-values", 1, 1, (a) => list_from(hash_entries("hash-values", a[0]).map(e => e[1])));
+def("hash->list hash-table->alist", 1, 1, (a) => list_from(hash_entries("hash->list", a[0]).map(e => new Pair(e[0], e[1]))));
+def("hash-for-each hash-table-walk", 2, 2, (a) => {
+	let f = need_fn("hash-for-each", a[1]);
+	for (let [key, value] of hash_entries("hash-for-each", a[0])) {
+		apply_fn(f, [key, value]);
+	}
+	return VOID;
+});
+
+// Printing and errors.
+
+def("display", 1, 1, (a) => {
+	emit_value(a[0], false);
+	return VOID;
+});
+def("write", 1, 1, (a) => {
+	emit_value(a[0], true);
+	return VOID;
+});
+def("newline", 0, 0, () => {
+	emit("\n");
+	return VOID;
+});
+def("print displayln println", 0, Infinity, (a) => {		// Each argument as display shows it, with spaces between, then a new line.
+	a.forEach((v, i) => {
+		if (i > 0) {
+			emit(" ");
+		}
+		emit_value(v, false);
+	});
+	emit("\n");
+	return VOID;
+});
+
+// ~a as display shows it, ~s as write does, ~% or ~n a new line, ~~ a tilde.
+
+function format(who, a) {
+	if (a.length === 0) {
+		fail(`${who} needs a template: a string, with ~a where each value goes.`);
+	}
+	let template = need_string(who, a[0]);
+	let next = 1;
+	let out = [];
+	let length = 0;
+	let i = 0;
+	while (i < template.length) {
+		let c = template[i++];
+		let piece = c;
+		if (c === "~") {
+			let d = (template[i++] || "").toLowerCase();
+			if (d === "a" || d === "s" || d === "d") {
+				if (next >= a.length) {
+					fail(`${who}: "${template.slice(0, 60)}" asks for more values than it was given.`);
+				}
+				piece = show(a[next++], d === "s", LIMITS.string + 1).text;
+			} else if (d === "%" || d === "n") {
+				piece = "\n";
+			} else if (d === "~") {
+				piece = "~";
+			} else {
+				fail(`${who}: unknown directive ~${d}. There are ~a (as display shows it), ~s (as write does), ~% (a new line) and ~~.`);
+			}
+		}
+		length += piece.length;
+		check_length(length);
+		out.push(piece);
+	}
+	if (next < a.length) {
+		fail(`${who}: "${template.slice(0, 60)}" was given more values than it asks for.`);
+	}
+	tick(out.length);
+	return new_string(out.join(""));
+}
+
+def("format", 1, Infinity, (a) => {						// (format "~a" x) gives a string, as (format #f ...) does; (format #t ...) prints.
+	if (typeof a[0] !== "boolean") {
+		return format("format", a);
+	}
+	let text = format("format", a.slice(1));
+	if (a[0] === false) {
+		return text;
+	}
+	emit(text);
+	return VOID;
+});
+def("printf", 1, Infinity, (a) => {
+	emit(format("printf", a));
+	return VOID;
+});
+
+def("error", 0, Infinity, (a) => {
+	let parts = a.map((v, i) => show(v, i > 0, 300).text);
+	fail(`The program raised an error: ${parts.join(" ") || "(no message)"}`);
+});
+
+def("help", 0, 0, () => {
+	emit(`Special forms: ${[...SPECIAL].filter(n => !["unquote", "unquote-splicing", "else", "=>", "import"].includes(n)).join(" ")}\nFunctions: ${[...PRIMS.keys()].join(" ")}\nAlso: pi.\n`);
+	return VOID;
+});
+
+// ------------------------------------------------------------------------------------------------
+
+function count_lines(code) {
+	return code.trim().split("\n").length;
+}
+
+// Runs a program. Never throws: returns
+//   {ok: true, output, output_cut, value, value_cut, steps}		value is null if the last expression gave none
+//   {ok: false, error, line, output, output_cut, steps, bug}		line is 0 if unknown; bug means the fault was the interpreter's own
+// opts: {random_int, max_steps, seconds}, for tests.
+
+function run_lisp(code, opts = {}) {
+
+	if (typeof code !== "string" || !code.trim()) {
+		return {ok: false, error: "code must be a non-empty string: the program to run.", line: 0, output: "", output_cut: false, steps: 0};
+	}
+	if (code.length > LIMITS.code) {
+		return {ok: false, error: `The program is too long (${code.length.toLocaleString("en-US")} characters; at most ${LIMITS.code.toLocaleString("en-US")}).`, line: 0, output: "", output_cut: false, steps: 0};
+	}
+
+	let outer = S;
+	let max_steps = opts.max_steps || LIMITS.steps;
+	let run = {
+		steps: 0,
+		max_steps: max_steps,
+		check_at: Math.min(max_steps + 1, 4096),
+		deadline: Date.now() + (opts.seconds || LIMITS.seconds) * 1000,
+		heap_limit: v8.getHeapStatistics().used_heap_size + LIMITS.megabytes * 1024 * 1024,
+		stack: [],
+		callbacks: 0,
+		line: 0,
+		out: [],
+		out_len: 0,
+		out_cut: false,
+		symbols: new Map(),
+		random_int: opts.random_int || crypto.randomInt,
+	};
+	S = run;
+
+	try {
+		run.sym_else = intern("else");
+		run.sym_arrow = intern("=>");
+		run.sym_unquote = intern("unquote");
+		run.sym_quasiquote = intern("quasiquote");
+		run.sym_splice = intern("unquote-splicing");
+
+		let forms = read_program(code.replaceAll("\r\n", "\n"));
+		if (forms.length === 0) {
+			fail("The program has nothing in it but comments.");
+		}
+
+		let nodes = forms.map(compile);			// All of it first, so nothing runs if any of it is malformed.
+		run.line = 0;
+
+		let env = new Env([], [], null);
+		for (let [name, prim] of PRIMS) {
+			env.define(intern(name), prim);
+		}
+		env.define(intern("pi"), Math.PI);
+		env.define(intern("true"), true);
+		env.define(intern("false"), false);
+
+		let value = VOID;
+		for (let node of nodes) {
+			value = exec(node, env);
+		}
+		let shown = value === VOID ? null : show(value, true, LIMITS.value);
+		return {ok: true, output: run.out.join(""), output_cut: run.out_cut, value: shown ? shown.text : null, value_cut: shown ? shown.cut : false, steps: run.steps};
+
+	} catch (error) {
+		let message;
+		let bug = false;
+		if (error instanceof LispError) {
+			message = error.message;
+		} else if (error instanceof RangeError && /call stack/i.test(error.message)) {
+			message = "Something in the program nests too deeply.";		// A backstop: the limits above should always come first.
+		} else if (error instanceof RangeError && /BigInt|string length|array length/i.test(error.message)) {
+			message = "Something grew too large to hold.";
+		} else {
+			message = "The interpreter itself failed, which is a fault in the room and not in your program. The host can see what happened.";
+			bug = String(error?.stack || error);
+		}
+		return {ok: false, error: message, line: run.line, output: run.out.join(""), output_cut: run.out_cut, steps: run.steps, bug};
+	} finally {
+		S = outer;
+	}
+}
+
+module.exports = {run_lisp, count_lines, LIMITS, FUNCTION_NAMES: [...PRIMS.keys()], SPECIAL_FORMS: [...SPECIAL]};

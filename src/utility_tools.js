@@ -1,9 +1,10 @@
 "use strict";
 
 // Tools that aren't about files: dice and shuffling (real randomness, announced to everyone so
-// nobody has to take the result on trust), a calculator (private, like thinking), and envelopes
-// (something committed to now, which the room keeps unchanged until it's opened). Anyone can open
-// an envelope, so several can be revealed in one call, unless its creator sealed it.
+// nobody has to take the result on trust), a calculator and a small Lisp (private, like
+// thinking), and envelopes (something committed to now, which the room keeps unchanged until
+// it's opened). Anyone can open an envelope, so several can be revealed in one call, unless its
+// creator sealed it.
 //
 // Two things are built on envelopes. A round collects one envelope from each of a list of
 // participants, and opens them together once everyone has filed; until then nobody can open or
@@ -12,6 +13,9 @@
 
 const crypto = require("crypto");
 const {calculate, NAMES_HELP} = require("./calc");
+const {run_lisp, count_lines, LIMITS: LISP_LIMITS} = require("./lisp");
+
+const thousands = (n) => n.toLocaleString("en-US");
 
 const UTILITY_TOOLS = [
 	{
@@ -44,6 +48,15 @@ const UTILITY_TOOLS = [
 			type: "object",
 			properties: {expression: {type: "string", description: "For example: 100000 / ln(10), or sqrt(2) * 1e6."}},
 			required: ["expression"],
+		},
+	},
+	{
+		name: "run_lisp",
+		description: `Run a program in a small Lisp, for what arithmetic alone can't settle: simulating a game, counting or searching through every case, checking a puzzle's answer, exact arithmetic on whole numbers of any size. You get back what the program printed and the value of its last expression. The other models don't see the program or its result. Each run starts fresh: nothing defined in one call is there in the next. The language is Scheme-like: define, lambda, let (and named let), let*, letrec, if, cond, case, and, or, when, unless, do, begin, set!, quote and quasiquote. Tail calls are proper, so a loop written as recursion can run as long as it likes. There are lists, vectors, strings and hash tables (make-hash, hash-ref, hash-set!, hash-update!), with the usual functions and also sort, range, filter, fold, string-split and string-join; print shows its arguments as display does, with spaces between, and ends the line. Whole numbers are exact up to ${thousands(LISP_LIMITS.digits)} digits, and other numbers are double precision. (random n) gives a whole number from 0 to n-1 with real randomness. (help) lists everything there is. There are no macros or continuations, no way to catch an error, and no files, network or clock. A run can take ${thousands(LISP_LIMITS.steps)} steps (each expression evaluated is one) and print ${thousands(LISP_LIMITS.output)} characters.`,
+		input_schema: {
+			type: "object",
+			properties: {code: {type: "string", description: "The program. For example: (define (fact n) (if (= n 0) 1 (* n (fact (- n 1))))) (fact 30)"}},
+			required: ["code"],
 		},
 	},
 	{
@@ -122,12 +135,12 @@ const UTILITY_TOOLS = [
 // except the newer ones named here. Claude's API compiles every strict tool in a request into
 // one grammar, and refuses the lot ("The compiled grammar is too large") when that grows past a
 // size it doesn't publish, well inside its stated limits of 20 strict tools and 24 optional
-// fields: it did so when these three joined in. So strict mode is kept for the tools that had
-// it when that last worked, and the test "strict tools" holds the total below that mark. The
-// room checks every tool's input itself, strict or not, and a model that leaves a field out of
-// one of these gets an error saying which.
+// fields: it did so when start_round, round_action and deal joined in. So strict mode is kept
+// for the tools that had it when that last worked, and the test "strict tools" holds the total
+// below that mark. The room checks every tool's input itself, strict or not, and a model that
+// leaves a field out of one of these gets an error saying which.
 
-const NOT_STRICT = ["start_round", "round_action", "deal"];
+const NOT_STRICT = ["run_lisp", "start_round", "round_action", "deal"];
 
 for (let t of UTILITY_TOOLS) {
 	if ((t.input_schema.required || []).length > 0 && !NOT_STRICT.includes(t.name)) {
@@ -562,8 +575,62 @@ function deal(envelopes, actor_name, input, roster, random_int) {
 	};
 }
 
+// run_lisp: what the program printed and gave, for the model, and a line about it for the host,
+// whose Markdown transcript also gets the program and the result in full (detail). Private, like
+// a calculation, so there's nothing to announce.
+
+function run_program(input, random_int) {
+
+	let one_line = (text, max) => {
+		let flat = text.trim().replace(/\s+/g, " ");
+		return flat.length > max ? `${flat.slice(0, max)}...` : flat;
+	};
+
+	let r = run_lisp(input.code, {random_int});
+	let code = typeof input.code === "string" ? input.code : "";
+	let lines = code.trim() ? count_lines(code) : 0;
+	let what = `a Lisp program${code.trim() ? `, ${one_line(code, 60)} (${lines === 1 ? "1 line" : `${lines} lines`}, ${thousands(r.steps)} step${r.steps === 1 ? "" : "s"})` : ""}`;
+	let detail = (content) => code.trim() ? {title: "The program, and what came back", blocks: [code.trim(), content]} : undefined;
+	let printed = r.output ? `${r.output.replace(/\n+$/, "")}${r.output_cut ? `\n(Cut off there: a run can print ${thousands(LISP_LIMITS.output)} characters.)` : ""}` : "";
+
+	if (!r.ok) {
+		let where = r.line > 0 && lines > 1 ? ` on line ${r.line}` : "";
+		let content = `Error${where}: ${r.error}${printed ? `\nPrinted before the error:\n${printed}` : ""}`;
+		return {
+			content,
+			is_error: true,
+			detail: detail(content),
+			summary: r.bug
+				? `ran ${what}, and the interpreter itself failed (a fault in src/lisp.js): ${one_line(r.bug, 300)}`
+				: `ran ${what}, error${where}: ${one_line(r.error, 200)}`,
+			announce: "",
+		};
+	}
+
+	let parts = [];
+	if (printed) {
+		parts.push(`Printed:\n${printed}`);
+	}
+	if (r.value !== null) {
+		parts.push(`=> ${r.value}${r.value_cut ? `... (cut off: the value is longer than ${thousands(LISP_LIMITS.value)} characters)` : ""}`);
+	}
+	if (parts.length === 0) {
+		parts.push("The program ran, but printed nothing, and its last expression had no value to show. End with the expression you want to see, or print it.");
+	}
+	if (r.steps > LISP_LIMITS.steps / 10) {
+		parts.push(`(Used ${thousands(r.steps)} of the ${thousands(LISP_LIMITS.steps)} steps a run can take.)`);
+	}
+	return {
+		content: parts.join("\n"),
+		is_error: false,
+		detail: detail(parts.join("\n")),
+		summary: `ran ${what}: ${r.value !== null ? `=> ${one_line(r.value, 80)}` : (printed ? `printed ${one_line(printed, 80)}` : "no output")}`,
+		announce: "",
+	};
+}
+
 // Returns {content, is_error, summary, announce}. announce is a notice for the other models.
-// A deal also returns entry: a log entry for the room to add, which shows each recipient their
+// run_lisp also returns detail, more for the host's transcript. A deal also returns entry: a log entry for the room to add, which shows each recipient their
 // own cards.
 // opts: {envelopes, random_int, roster, present}. roster is the names of everyone in the room,
 // and present those of them who aren't sitting out, the two things rounds and deals need to
@@ -702,6 +769,10 @@ function run_utility_tool(tool_use, actor_name, opts = {}) {
 				summary: what,
 				announce: `${actor_name} ${what}.`,
 			};
+		}
+
+		if (tool_use.name === "run_lisp") {
+			return run_program(input, random_int);
 		}
 
 		if (tool_use.name === "calculate") {

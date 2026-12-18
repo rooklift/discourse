@@ -1089,7 +1089,8 @@ const room_prototype = {
 				// session dies during a later step. The step is complete before listeners run.
 				// "announce" (dice rolls, changes to shared files) is shown to the other models.
 
-				this.append({kind: "tool_op", author: p.name, tool: t.name, summary: r.summary, is_error: r.is_error, announce: r.announce || ""});
+				this.append(Object.assign({kind: "tool_op", author: p.name, tool: t.name, summary: r.summary, is_error: r.is_error, announce: r.announce || ""},
+					r.detail ? {detail: r.detail} : {}));		// A program a model ran, for the host's transcript; the models never see it.
 				if (r.entry) {							// A deal: each recipient sees their own cards.
 					this.append(Object.assign({author: p.name}, r.entry));
 				}

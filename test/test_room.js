@@ -102,9 +102,9 @@ function validate_request(req) {
 	let library = names.filter(n => ["list_library", "open_library_item", "reveal_library_item"].includes(n));
 	assert(library.length === 0 || (library.length === 3 && names.slice(-3).join() === "list_library,open_library_item,reveal_library_item"), "all three library tools, last, or none");
 	names = names.filter(n => !library.includes(n));
-	assert.deepStrictEqual(names.slice(0, 15), ["pass", "leave_room", "sit_out", "note_to_host", "room_status", "roll_dice", "shuffle", "calculate", "create_envelope", "open_envelope", "peek_envelope", "start_round", "round_action", "deal", "zoom_image"]);
+	assert.deepStrictEqual(names.slice(0, 16), ["pass", "leave_room", "sit_out", "note_to_host", "room_status", "roll_dice", "shuffle", "calculate", "run_lisp", "create_envelope", "open_envelope", "peek_envelope", "start_round", "round_action", "deal", "zoom_image"]);
 	assert.strictEqual(new Set(names).size, names.length, "tool names are unique");
-	assert(names.length === 15 || (names.length === 24 && names[23] === "render_svg"), "either no file tools, or all eight and render_svg");
+	assert(names.length === 16 || (names.length === 25 && names[24] === "render_svg"), "either no file tools, or all eight and render_svg");
 }
 
 // A fake backend. script(name, req, n) returns a response (or throws). Records all requests.
@@ -1133,6 +1133,411 @@ test("calculator: model input can never run as code", () => {
 	assert.strictEqual(run_utility_tool({name: "calculate", input: {expression: "6*7"}}, "Opus").content, "6*7 = 42");
 });
 
+// ------------------------------------------------------------------------------------------------
+// The Lisp.
+
+const lisp = require("../src/lisp");
+
+// What a program gives: its value as written, "(nothing)" if it has none, or "error: ...".
+
+function lisp_result(code, opts = {}) {
+	let r = lisp.run_lisp(code, opts);
+	assert(!r.bug, `the interpreter itself failed on ${code.slice(0, 60)}: ${r.bug}`);
+	return r.ok ? (r.value === null ? "(nothing)" : r.value) : `error: ${r.error}`;
+}
+
+test("lisp: the language, from define and lambda to quasiquote and tail calls", () => {
+	let cases = [
+		["(define x 1) (set! x (+ x 1)) x", "2"],
+		["(define (fact n) (if (= n 0) 1 (* n (fact (- n 1))))) (fact 10)", "3628800"],
+		["((lambda (a b) (list b a)) 1 2)", "(2 1)"],
+		["(define (f . args) args) (f 1 2 3)", "(1 2 3)"],
+		["(define (g a . rest) (list a rest)) (g 1 2 3)", "(1 (2 3))"],
+		["((lambda args args))", "()"],
+		["(define (make-counter) (let ((n 0)) (lambda () (set! n (+ n 1)) n))) (define c (make-counter)) (c) (c) (c)", "3"],
+		["(define (f) (define a 1) (define (g) (* a 2)) (g)) (f)", "2"],
+		["(define a 1) (define (f) a) (define a 2) (f)", "2"],
+		["(let ((x 1) (y 2)) (+ x y))", "3"],
+		["(define x 10) (let ((x 1) (y x)) (list x y))", "(1 10)"],
+		["(let* ((x 1) (y (* x 2))) (list x y))", "(1 2)"],
+		["(let* ((x 1) (f (lambda () x)) (x 2)) (list x (f)))", "(2 1)"],
+		["(letrec ((even? (lambda (n) (if (= n 0) #t (odd? (- n 1))))) (odd? (lambda (n) (if (= n 0) #f (even? (- n 1)))))) (even? 1001))", "#f"],
+		["(let loop ((i 0) (acc '())) (if (= i 3) (reverse acc) (loop (+ i 1) (cons i acc))))", "(0 1 2)"],
+		["(let () 5)", "5"],
+		["(if #f 1)", "(nothing)"],
+		["(if '() 'truthy 'falsy)", "truthy"],
+		["(if 0 'truthy 'falsy)", "truthy"],
+		["(cond (#f 1) ((+ 1 1)) (else 3))", "2"],
+		["(cond (#f 1))", "(nothing)"],
+		["(cond ((assv 2 '((1 . one) (2 . two))) => cdr) (else 'none))", "two"],
+		["(case (* 2 3) ((2 3 5 7) 'prime) ((1 4 6 8 9) 'composite) (else 'other))", "composite"],
+		["(case \"x\" ((\"x\") 'string) (else 'no))", "string"],
+		["(case 'z ((a) 1))", "(nothing)"],
+		["(list (and) (and 1 2 3) (and 1 #f 3) (or) (or #f 2 3) (or #f #f))", "(#t 3 #f #f 2 #f)"],
+		["(list (when #t 1 2) (unless #f 1 2))", "(2 2)"],
+		["(when #f 1)", "(nothing)"],
+		["(do ((i 0 (+ i 1)) (acc '() (cons i acc))) ((= i 4) acc))", "(3 2 1 0)"],
+		["(define fs '()) (do ((i 0 (+ i 1))) ((= i 3)) (set! fs (cons (lambda () i) fs))) (map (lambda (f) (f)) fs)", "(2 1 0)"],
+		["(begin)", "(nothing)"],
+		["(begin 1 2)", "2"],
+		["'(1 2 . 3)", "(1 2 . 3)"],
+		["''a", "'a"],
+		["(let ((x '(a b))) `(x ,x ,@x . end))", "(x (a b) a b . end)"],
+		["`(1 ,@'() . ,(+ 1 1))", "(1 . 2)"],
+		["`(a `(b ,(c ,(+ 1 2))))", "(a `(b ,(c 3)))"],
+		["`#(1 ,(+ 1 1))", "#(1 2)"],
+		["[list 1 #t #f #true #false]", "(1 #t #f #t #f)"],
+		["; a comment\n#| a block #| inside another |# |#\n(+ 1 #;(dropped) 3)", "4"],
+		["(import (scheme base)) (assert (= 1 1)) 'ok", "ok"],
+		["(list car (lambda (x) x) (let ((named (lambda (x) x))) named))", "(#<function car> #<function> #<function named>)"],
+		["(list (void) (if #f #f))", "(#<void> #<void>)"],
+		// Tail calls loop, whichever form they pass through; other calls nest, to a great depth.
+		["(let loop ((i 0)) (if (< i 200000) (loop (+ i 1)) i))", "200000"],
+		["(define (ev? n) (if (= n 0) #t (od? (- n 1)))) (define (od? n) (if (= n 0) #f (ev? (- n 1)))) (ev? 200001)", "#f"],
+		["(define (f x) (and #t (or #f (when #t (unless #f (begin (cond ((> x 0) (let* ((y x)) (f (- y 1)))) (else 'done)))))))) (f 150000)", "done"],
+		["(define (f n) (if (= n 0) 'done (apply f (list (- n 1))))) (f 150000)", "done"],
+		["(define (deep n) (if (= n 0) 0 (+ 1 (deep (- n 1))))) (deep 90000)", "90000"],
+		["(define (tree d) (if (= d 0) 1 (apply + (map (lambda (i) (tree (- d 1))) '(1 2))))) (tree 10)", "1024"],
+	];
+	for (let [code, want] of cases) {
+		assert.strictEqual(lisp_result(code), want, code);
+	}
+});
+
+test("lisp: numbers are exact when whole, at any size, and doubles otherwise", () => {
+	let cases = [
+		["(list (+) (*) (+ 1 2 3) (- 10) (- 10 3 2) (* 2 3 4) (/ 6 3) (/ 7 2) (/ 2))", "(0 1 6 -10 5 24 2 3.5 0.5)"],
+		["(list (quotient 17 5) (remainder -17 5) (modulo -17 5) (modulo 17 -5))", "(3 -2 3 -3)"],
+		["(list (expt 2 10) (expt 2 -2) (expt 0 0) (expt -1 1000001) (expt 2 0.5))", "(1024 0.25 1 -1 1.4142135623730951)"],
+		["(* 99999999999 99999999999)", "9999999999800000000001"],
+		["(+ (expt 2 53) 1)", "9007199254740993"],
+		["(- (expt 2 64) 1)", "18446744073709551615"],
+		["(- (expt 10 20) (expt 10 20))", "0"],
+		["(list (/ (expt 10 30) (expt 10 28)) (/ (expt 10 30) 3) (* 1.5 1e20))", "(100 3.333333333333333e+29 150000000000000000000.0)"],
+		["(list (quotient (expt 10 30) 7) (modulo (expt 10 30) 7) (modulo (- (expt 10 30)) 7))", "(142857142857142857142857142857 1 6)"],
+		["(list (gcd (expt 2 100) (expt 6 50)) (lcm 4 6 10) (expt-mod 2 1000 1000007) (isqrt (expt 10 40)) (isqrt 99))", "(1125899906842624 60 783922 100000000000000000000 9)"],
+		["(list (sqrt 16) (sqrt 2) (sqrt (expt 10 40)))", "(4 1.4142135623730951 100000000000000000000)"],
+		["(list (round 2.5) (round 3.5) (round -2.5) (truncate -2.7) (floor -2.5) (ceiling 2.1) (exact (floor 2.7)))", "(2 4 -2 -2 -3 3 2)"],
+		["(list (abs -5) (abs (- (expt 10 30))) (min 3 1 2) (max 1 (expt 10 30) 5))", "(5 1000000000000000000000000000000 1 1000000000000000000000000000000)"],
+		["(list (= 1 1.0) (< 1 2 3) (< 1 3 2) (= (expt 10 30) (* (expt 10 15) (expt 10 15))) (< (expt 10 30) 1e31))", "(#t #t #f #t #t)"],
+		["(list (even? (expt 10 30)) (odd? 7) (zero? 0) (exact? 1.5) (exact? (expt 10 30)) (integer? 2.0) (number? 'a))", "(#t #t #t #f #t #t #f)"],
+		["(list (number->string 255 16) (number->string (expt 2 70) 2) (number->string 1.5))", "(\"ff\" \"10000000000000000000000000000000000000000000000000000000000000000000000\" \"1.5\")"],
+		["(list (string->number \"1e3\") (string->number \"ff\" 16) (string->number \"abc\") (string->number \"123456789012345678901234567890\") (string->number \"\"))", "(1000 255 #f 123456789012345678901234567890 #f)"],
+		["(list (exp 0) (log 100 10) (atan 1 1) (sin 0) (+ 0.1 0.2) 1e21 1e400 (- 1e400) .5 -0.0)", "(1 2 0.7853981633974483 0 0.30000000000000004 1e+21 +inf.0 -inf.0 0.5 0)"],
+		["(define (fact n) (if (= n 0) 1 (* n (fact (- n 1))))) (list (fact 25) (string-length (number->string (fact 1000))))", "(15511210043330985984000000 2568)"],
+		["(define (fib n) (let loop ((a 0) (b 1) (i 0)) (if (= i n) a (loop b (+ a b) (+ i 1))))) (fib 300)", "222232244629420445529739893461909967206666939096499764990979600"],
+	];
+	for (let [code, want] of cases) {
+		assert.strictEqual(lisp_result(code), want, code);
+	}
+});
+
+test("lisp: lists, vectors, hash tables and strings", () => {
+	let cases = [
+		["(list (cons 1 2) (cadr '(1 2 3)) (cddr '(1 2 3)) (length '(1 2 3)) (reverse '(1 2 3)) (last '(1 2 3)) (first '(1 2)) (second '(1 2)))", "((1 . 2) 2 (3) 3 (3 2 1) 3 1 2)"],
+		["(list (append '(1) '(2 3) '() '(4)) (append) (append '(1) 2) (list-ref '(a b c) 2) (list-tail '(a b c) 1) (take '(1 2 3) 2) (drop '(1 2 3) 2))", "((1 2 3 4) () (1 . 2) c (b c) (1 2) (3))"],
+		["(list (memq 'b '(a b c)) (member \"b\" '(\"a\" \"b\")) (assq 'b '((a 1) (b 2))) (assoc \"b\" '((\"a\" . 1) (\"b\" . 2))) (memq 'z '(a)))", "((b c) (\"b\") (b 2) (\"b\" . 2) #f)"],
+		["(list (map + '(1 2 3) '(10 20 30)) (map (lambda (x) (* x x)) #(1 2 3)) (filter odd? (range 10)) (remove odd? (range 5)))", "((11 22 33) (1 4 9) (1 3 5 7 9) (0 2 4))"],
+		["(list (fold + 0 '(1 2 3)) (fold cons '() '(1 2 3)) (fold-left cons '() '(1 2 3)) (fold-right cons '() '(1 2 3)) (reduce + 0 '(1 2 3)))", "(6 (3 2 1) (((() . 1) . 2) . 3) (1 2 3) 6)"],
+		["(list (apply + 1 2 '(3 4)) (apply max (range 100000)) (any even? '(1 3 4)) (every even? '(2 4)) (count even? (range 10)) (find even? '(1 4 6)) (list-index even? '(1 4 6)))", "(10 99999 #t #t 5 4 1)"],
+		["(list (delete 2 '(1 2 3 2)) (delete-duplicates '(1 2 1 \"a\" \"a\" (1 2) (1 2))) (append-map (lambda (x) (list x x)) '(1 2)))", "((1 3) (1 2 \"a\" (1 2)) (1 1 2 2))"],
+		["(list (range 3) (range 2 5) (range 10 0 -3) (range 0 1 0.25) (iota 3 1))", "((0 1 2) (2 3 4) (10 7 4 1) (0 0.25 0.5 0.75) (1 2 3))"],
+		["(list (sort '(3 1 2)) (sort '(\"b\" \"a\") string<?) (sort > '(1 3 2)) (sort #(3 1 2) <))", "((1 2 3) (\"a\" \"b\") (3 2 1) #(1 2 3))"],
+		["(sort '((b 2) (a 2) (c 1)) (lambda (x y) (< (cadr x) (cadr y))))", "((c 1) (b 2) (a 2))"],
+		["(list (equal? '(1 (2 #(3))) '(1 (2 #(3)))) (eq? 'a 'a) (eqv? 2 2) (equal? \"a\" \"a\") (equal? '(1 2) '(1 3)) (list? '(1 2)) (list? '(1 . 2)) (null? '()) (pair? '()))", "(#t #t #t #t #f #t #f #t #f)"],
+		["(define v (make-vector 3 0)) (vector-set! v 1 'x) (list v (vector-length v) (vector-ref v 1) (vector->list (vector-map (lambda (x) (list x)) #(1 2))) (list->vector '(1 2)))", "(#(0 x 0) 3 x ((1) (2)) #(1 2))"],
+		["(define h (make-hash)) (hash-set! h '(1 2) 'a) (hash-set! h \"k\" 'b) (hash-set! h 'k 'c) (hash-set! h 1 'd) (list (hash-ref h (list 1 2)) (hash-ref h \"k\") (hash-ref h 'k) (hash-ref h 1.0) (hash-ref h 'none #f) (hash-count h))", "(a b c d #f 4)"],
+		["(define h (make-hash)) (for-each (lambda (w) (hash-update! h w (lambda (n) (+ n 1)) 0)) '(a b a c a)) (list (hash->list h) (hash-keys h) (hash-values h) h)", "(((a . 3) (b . 1) (c . 1)) (a b c) (3 1 1) #hash((a . 3) (b . 1) (c . 1)))"],
+		["(define h (make-hash)) (hash-set! h 'a 1) (hash-remove! h 'a) (list (hash-has-key? h 'a) (hash-keys h) (hash-ref h 'a (lambda () 'made)))", "(#f () made)"],
+		["(define h (make-hash-table)) (hash-table-set! h \"1\" 'string) (hash-table-set! h 1 'number) (hash-table-set! h '(\"1\") 'list) (hash-table-set! h '(1) 'other) (hash-table-count h)", "4"],
+		["(list (string-append \"a\" \"b\") (string-length \"hello\") (substring \"hello\" 1 3) (string-upcase \"abc\") (string-ref \"abc\" 1) (string-reverse \"abc\") (string-trim \"  x  \"))", "(\"ab\" 5 \"el\" \"ABC\" \"b\" \"cba\" \"x\")"],
+		["(list (string->list \"abc\") (list->string (reverse (string->list \"abc\"))) (string=? \"a\" \"a\" \"a\") (string<? \"a\" \"b\") (string-ci=? \"A\" \"a\"))", "((\"a\" \"b\" \"c\") \"cba\" #t #t #t)"],
+		["(list (string-split \"a,b,c\" \",\") (string-split \"  a b  c \") (string-join '(\"a\" \"b\") \"-\") (string-index \"hello\" \"l\") (string-contains \"hello\" \"xyz\") (string-replace \"a-b-c\" \"-\" \"+\"))", "((\"a\" \"b\" \"c\") (\"a\" \"b\" \"c\") \"a-b\" 2 #f \"a+b+c\")"],
+		["(list (string \"n = \" 5 #\\! '(1 \"x\")) (string-pad-left 5 3 #\\0) (format \"~a + ~s = ~a~%\" 1 \"x\" '(1 \"y\")) (make-string 3 #\\z))", "(\"n = 5!(1 x)\" \"005\" \"1 + \\\"x\\\" = (1 y)\\n\" \"zzz\")"],
+		["(list (char->integer #\\A) (integer->char 97) (char-upcase #\\a) (char-alphabetic? #\\a) (char-numeric? #\\a) (char=? #\\a #\\a) #\\space #\\( (string->symbol \"x\") (symbol->string 'x))", "(65 \"a\" \"A\" #t #f #t \" \" \"(\" x \"x\")"],
+		["(count (lambda (c) (char=? c #\\r)) (string->list \"strawberry\"))", "3"],
+		["\"a\\nb\\t\\\"q\\\"\\x41;\"", "\"a\\nb\\t\\\"q\\\"A\""],
+	];
+	for (let [code, want] of cases) {
+		assert.strictEqual(lisp_result(code), want, code);
+	}
+});
+
+test("lisp: mistakes get an error that says what and where, before anything runs if the program is malformed", () => {
+	let cases = [
+		["(", /^The bracket opened on line 1 is never closed\.$/],
+		["(+ 1 2))", /^There's a "\)" on line 1 with no bracket open/],
+		["(list 1 2]", /^A "\(" opened on line 1 is closed with "\]" on line 1\.$/],
+		["\"abc", /^The string opened on line 1 is never closed\.$/],
+		["#| never ends", /never closed/],
+		["(a . )", /nothing after it/],
+		["1/2", /^There are no fractions here: for 1\/2 on line 1, write \(\/ 1 2\)\.$/],
+		["#q", /isn't something this Lisp reads/],
+		["; nothing but a comment", /^The program has nothing in it but comments\.$/],
+		["(1 2 3)", /^1 isn't a function, so it can't be called: \(1 2 3\)$/],
+		["(car 5)", /^car needs a pair, but was given 5\.$/],
+		["(car '())", /^car needs a list with something in it, but was given \(\)\.$/],
+		["(foo)", /^Unknown name: foo\.$/],
+		["nil", /^Unknown name: nil \(the empty list is '\(\), and false is #f\)\.$/],
+		["(setq x 1)", /^Unknown name: setq \(use set!, or define for a new name\)\.$/],
+		["(set! y 1)", /^Unknown name: y\.$/],
+		["(if)", /^This "if" isn't written the way it should be: \(if\)$/],
+		["(let ((x 1) y) x)", /^This "let" isn't written the way it should be/],
+		["(lambda (x))", /^A function needs a body: \(lambda \(x\)\)$/],
+		["(define if 1)", /^"if" is part of the language, so it can't be used as a name/],
+		["(cond (else 1) (#t 2))", /else has to come last/],
+		["else", /^"else" can't be used here\.$/],
+		["()", /^\(\) isn't an expression\. For the empty list, write '\(\)\.$/],
+		["(+ 1 . 2)", /isn't written the way it should be/],
+		["(define (two a b) a) (two 1)", /^two takes 2 arguments, but was given 1\.$/],
+		["((lambda (x) x))", /^The function takes 1 argument, but was given 0\.$/],
+		["(car)", /^car takes 1 argument, but was given 0\.$/],
+		["(+ 'a 1)", /^\+ needs numbers, but was given a\.$/],
+		["(/ 1 0)", /^Division by zero\.$/],
+		["(modulo 5 0)", /^modulo: division by zero\.$/],
+		["(sqrt -1)", /^sqrt needs a number that's 0 or more/],
+		["(exact 1.5)", /there are no fractions here/],
+		["(vector-ref #(1 2) 2)", /^vector-ref needs a position from 0 to 1, but was given 2\.$/],
+		["(list-ref '(1 2) 2)", /the list has only 2 items/],
+		["(string-ref \"abc\" 3)", /^string-ref needs a position from 0 to 2, but was given 3\.$/],
+		["(hash-ref (make-hash) 'x)", /there's no entry for x\. Give a default/],
+		["(hash-set! (make-hash) car 1)", /^A hash key must be a number, string, symbol or boolean, or a list or vector of those/],
+		["(sort '(1 a))", /give it a function that says which comes first/],
+		["(format \"~a\")", /asks for more values than it was given/],
+		["(format #t)", /^format needs a template: a string, with ~a where each value goes\.$/],
+		["(apply + 1)", /^apply needs a list, but was given 1\.$/],
+		["(error \"bad thing:\" 42 \"str\" '(1 2))", /^The program raised an error: bad thing: 42 "str" \(1 2\)$/],
+		["(assert (= 1 2))", /^Assertion failed: \(= 1 2\)$/],
+		["(assert (= 1 2) \"arithmetic holds\")", /^Assertion failed \(arithmetic holds\): \(= 1 2\)$/],
+	];
+	for (let [code, want] of cases) {
+		let r = lisp.run_lisp(code);
+		assert(!r.ok && !r.bug && want.test(r.error), `${code} gave ${r.ok ? r.value : r.error}`);
+	}
+
+	// The line is where the mistake is, not where the call that led to it was made, and not
+	// where the last call returned from.
+	let line = (code) => lisp.run_lisp(code).line;
+	assert.strictEqual(line("(define (f) (g))\n(define (g)\n  (car '()))\n(f)"), 3);
+	assert.strictEqual(line("(define (f x)\n  (* x 2))\n(list (f 1)\n  (f 2)\n  (+ (f 3) \"a\"))"), 5);
+	assert.strictEqual(line("(define x 1)\n\n(display y)"), 3);
+
+	// What was printed before an error still comes back; a malformed program prints nothing.
+	let r = lisp.run_lisp("(display \"before\")\n(car '())");
+	assert.deepStrictEqual([r.ok, r.output, r.line], [false, "before", 2]);
+	r = lisp.run_lisp("(display \"before\")\n(if)");
+	assert.deepStrictEqual([r.ok, r.output, r.line, r.steps], [false, "", 2, 0], "nothing runs if any of it is malformed");
+});
+
+test("lisp: every limit stops a run with an error it can act on", () => {
+	let L = lisp.LIMITS;
+	let small = {max_steps: 200000};
+	let cases = [
+		["(let loop () (loop))", small, /^The program used more than 200,000 steps, which is the limit for one run\./],
+		["(do () (#f))", small, /more than 200,000 steps/],
+		["(define (f n) (+ 1 (f n))) (f 1)", {}, /^Calls nested more than 100,000 deep, which is the limit\./],
+		["(define (a) (cons 1 (b))) (define (b) (cons 2 (a))) (a)", {}, /nested more than 100,000 deep/],
+		["(define (m n) (map (lambda (x) (m (+ n 1))) '(1))) (m 0)", {}, /^Built-in functions that call your functions .* were nested more than 200 deep/],
+		["(define (s n) (sort '(2 1) (lambda (a b) (s (+ n 1))))) (s 0)", {}, /nested more than 200 deep/],
+		["(let loop ((s \"x\")) (loop (string-append s s)))", small, /^A string grew past 100,000 characters, which is the limit\.$/],
+		["(string-replace (make-string 100000 #\\a) \"a\" \"bb\")", small, /A string grew past/],
+		["(make-string 1e9)", {}, /^make-string needs a length from 0 to 100000/],
+		["(let loop ((x 3)) (loop (* x x)))", small, /^A whole number grew past 10,000 digits, which is the limit\.$/],
+		["(expt 10 100000)", {}, /would have more than 10,000 digits/],
+		["(expt 2 (expt 2 100))", {}, /would have more than 10,000 digits/],
+		["(string->number (make-string 20000 #\\9))", {}, /at most 10,000 digits/],
+		["(string->number (make-string 20000 #\\z) 36)", {}, /at most 10,000 digits/],
+		["(make-vector 1e9)", {}, /^make-vector needs a size from 0 to 100,000/],
+		["(range 1e12)", {}, /^range would make 1000000000000 numbers/],
+		["(define v (vector 1)) (vector-set! v 0 v) (define w (vector 1)) (vector-set! w 0 w) (equal? v w)", small, /more than 200,000 steps/],
+		["(define v (vector 1)) (vector-set! v 0 v) (hash-set! (make-hash) v 1)", {}, /nested more than 50 deep can't be a hash key/],
+		["(".repeat(300) + ")".repeat(300), {}, /^The program nests more than 200 deep \(line 1\)\.$/],
+		["'".repeat(5000) + "a", {}, /nests more than 200 deep/],
+		["#;".repeat(5000) + "a", {}, /nests more than 200 deep/],
+		["1 ".repeat(L.code / 2 + 1), {}, /^The program is too long \(20,002 characters; at most 20,000\)\.$/],
+		["(let loop () (loop))", {max_steps: 1e15, seconds: 0.05}, /^The program ran for more than 3 seconds, which is the limit for one run\./],
+	];
+	for (let [code, opts, want] of cases) {
+		let r = lisp.run_lisp(code, opts);
+		assert(!r.ok && !r.bug && want.test(r.error), `${code.slice(0, 60)} gave ${r.ok ? r.value : r.error}${r.bug || ""}`);
+	}
+
+	// Memory: a run that grows the heap too far is stopped, whatever it was building.
+	let megabytes = L.megabytes;
+	L.megabytes = 16;
+	try {
+		let r = lisp.run_lisp("(let loop ((acc '())) (loop (cons (range 100000) acc)))");
+		assert(!r.ok && /^The program used more than about 16 MB of memory/.test(r.error), r.error);
+	} finally {
+		L.megabytes = megabytes;
+	}
+
+	// Output and the final value are cut, not refused; something that holds itself prints up to a depth.
+	let r = lisp.run_lisp("(let loop ((i 0)) (when (< i 3000) (display \"ab\") (loop (+ i 1))))");
+	assert.deepStrictEqual([r.ok, r.output.length, r.output_cut], [true, L.output, true]);
+	r = lisp.run_lisp("(range 2000)");
+	assert.deepStrictEqual([r.ok, r.value.length, r.value_cut], [true, L.value, true]);
+	r = lisp.run_lisp("(define v (vector 1)) (vector-set! v 0 v) v");
+	assert(r.ok && r.value.includes("...") && r.value.length < 300, "a vector inside itself");
+	r = lisp.run_lisp("(define (nest n acc) (if (= n 0) acc (nest (- n 1) (list acc)))) (define a (nest 50000 '())) (define b (nest 50000 '())) (display a) (equal? a b)");
+	assert.deepStrictEqual([r.ok, r.value], [true, "#t"], "data nested deeper than JavaScript's stack is compared and printed without it");
+});
+
+test("lisp: no program can tie up the room", () => {
+	// A run is synchronous, so a slow one would freeze the room and the host's controls. Each
+	// of these has to stop by itself, having done no harm: most by the step limit, which is
+	// lowered here to keep the test quick, and the last few at the limits a model really has.
+	let string = "(define s (make-string 100000 #\\a))";
+	let big = "(define x (- (expt 10 9999) 1))";
+	let hostile = [
+		"(let loop ((acc '())) (loop (cons acc acc)))",
+		"(let loop ((acc '()) (i 0)) (loop (cons (lambda () i) acc) (+ i 1)))",
+		`${string} (let loop ((acc '()) (i 0)) (loop (cons (substring s 0 (- 100000 (modulo i 7))) acc) (+ i 1)))`,
+		`${string} (let loop ((acc '())) (loop (cons (string-upcase s) acc)))`,
+		`${string} (let loop () (string<? s s) (string-index s "b") (string-split s "") (loop))`,
+		`${string} (let loop () (format "~a~a" s s) (loop))`,
+		`${string} (define h (make-hash)) (let loop ((i 0)) (hash-set! h (substring s 0 (- 100000 i)) 1) (loop (+ i 1)))`,
+		"(let loop ((acc '())) (loop (cons (make-vector 100000 0) acc)))",
+		"(define h (make-hash)) (let loop ((i 0)) (hash-set! h i (list i i)) (loop (+ i 1)))",
+		"(let loop ((i 0)) (string->symbol (number->string i)) (loop (+ i 1)))",
+		`${big} (let loop ((i 0)) (* x x) (loop (+ i 1)))`,
+		`${big} (let loop ((acc '()) (i 0)) (loop (cons (+ x i) acc) (+ i 1)))`,
+		`${big} (let loop () (quotient x 7) (modulo x (isqrt x)) (gcd x (+ x 2)) (expt-mod 3 x x) (sqrt x) (loop))`,
+		`${big} (let loop () (number->string x) (display x) (string->number (number->string x 36) 36) (loop))`,
+		"(let loop () (sort (range 20000 0 -1) <) (shuffle (range 1000)) (delete-duplicates (range 1000)) (loop))",
+		"(sort (range 20000) (lambda (a b) #t))",
+		"(define l (range 100000)) (let loop () (append l l) (length l) (list-tail l 99999) (member -1 l) (loop))",
+		"(define (f . xs) (apply f xs)) (f 1 2 3)",
+		"(define (f . xs) (cons 1 (apply f xs))) (f 1 2 3)",
+		"(define v (make-vector 1000 0)) (vector-fill! v v) (let loop () (display v) (loop))",
+		`(define (f) (+ ${"1 ".repeat(9000)})) (let loop () (f) (loop))`,
+		`(define (f x) (case x ((${"1 ".repeat(9000)}) 'a) (else 'b))) (let loop () (f 0) (loop))`,
+		"(error (make-string 100000 #\\a) (range 100000))",
+	];
+	let full = [
+		"(let loop () (loop))",
+		"(define h (make-hash)) (for-each (lambda (i) (hash-set! h i i)) (range 100000)) (let loop ((acc '())) (loop (cons (hash->list h) acc)))",
+	];
+	let check = (code, opts, limit) => {
+		let start = process.hrtime.bigint();
+		let r = lisp.run_lisp(code, opts);
+		let ms = Number(process.hrtime.bigint() - start) / 1e6;
+		assert(!r.bug, `the interpreter itself failed on ${code.slice(0, 60)}: ${r.bug}`);
+		assert(r.ok || /limit|raised an error/.test(r.error), `${code.slice(0, 60)}: ${r.error}`);
+		assert(ms < limit, `${code.slice(0, 60)} took ${ms.toFixed(0)} ms`);
+	};
+	for (let code of hostile) {
+		check(code, {max_steps: 300000}, 1500);
+	}
+	for (let code of full) {
+		check(code, {}, (lisp.LIMITS.seconds + 3) * 1000);
+	}
+});
+
+test("lisp: nothing a program names can reach JavaScript, and nothing carries over between runs", () => {
+	let before = Object.getOwnPropertyNames(Object.prototype).sort().join();
+	for (let name of ["constructor", "__proto__", "prototype", "toString", "valueOf", "hasOwnProperty", "process", "require", "globalThis", "module", "eval", "Function", "this", "console", "S", "LIMITS"]) {
+		assert.strictEqual(lisp_result(name), `error: Unknown name: ${name}.`, `${name} is just a name nobody defined`);
+		assert.strictEqual(lisp_result(`(${name} 1)`), `error: Unknown name: ${name}.`);
+		assert.strictEqual(lisp_result(`(define ${name} 5) (set! ${name} (+ ${name} 1)) ((lambda (${name}) ${name}) ${name})`), "6", `${name} works as a name like any other`);
+		assert.strictEqual(lisp_result(`(define h (make-hash)) (list (hash-ref h "${name}" 'no) (hash-ref h '${name} 'no) (hash-has-key? h "${name}") (begin (hash-set! h "${name}" 1) (hash-set! h '${name} 2) (hash-count h)))`), "(no no #f 2)");
+		assert.strictEqual(lisp_result(`(symbol->string (string->symbol "${name}"))`), `"${name}"`);
+		assert.strictEqual(lisp_result(`(case '${name} ((${name}) 'hit) (else 'miss))`), "hit");
+	}
+	assert(lisp_result("(hash-ref (make-hash) \"__proto__\")").startsWith("error: hash-ref: there's no entry for \"__proto__\"."));
+	assert.strictEqual(Object.getOwnPropertyNames(Object.prototype).sort().join(), before, "Object.prototype is as it was");
+	assert.strictEqual(({}).polluted, undefined);
+
+	// Each run starts from nothing: no definition, no change to a built-in, and no change to a
+	// literal in the program outlives its run, whether it ended well or badly.
+	assert.strictEqual(lisp_result("(define x 1) (define (car p) 'mine) (set! + -) (list x (car '(1)) (+ 5 1))"), "(1 mine 4)");
+	assert.strictEqual(lisp_result("(list (car '(1)) (+ 5 1))"), "(1 6)");
+	assert.strictEqual(lisp_result("x"), "error: Unknown name: x.");
+	assert.strictEqual(lisp_result("(define v #(1 2)) (vector-set! v 0 'changed) (car 5)"), "error: car needs a pair, but was given 5.");
+	assert.strictEqual(lisp_result("(define v #(1 2)) v"), "#(1 2)");
+	assert.strictEqual(lisp_result("(let loop () (loop))", {max_steps: 1000}).slice(0, 30), "error: The program used more t");
+	assert.strictEqual(lisp_result("(+ 1 2)"), "3", "a run that hit a limit leaves the next one a full allowance");
+
+	// random draws from the room's randomness; the answers are whole numbers in range.
+	let next = 0;
+	assert.strictEqual(lisp_result("(list (random 6) (random 6) (random 1000))", {random_int: (lo, hi) => lo + (next++ % (hi - lo))}), "(0 1 2)");
+	let r = lisp.run_lisp("(define (roll) (+ 1 (random 6))) (let loop ((i 0) (ok #t)) (if (= i 500) (list ok (< (random) 1)) (let ((d (roll))) (loop (+ i 1) (and ok (integer? d) (<= 1 d 6))))))");
+	assert.strictEqual(r.value, "(#t #t)");
+	assert.strictEqual(lisp_result("(sort (shuffle (range 10)))"), "(0 1 2 3 4 5 6 7 8 9)");
+	assert(/^error: random needs a whole number from 1 to 2\^47/.test(lisp_result("(random 0)")));
+	assert.strictEqual(lisp_result("(< -1 (random (expt 2 47)) (expt 2 47))"), "#t", "the widest range the room's randomness takes");
+	assert(/^error: random needs/.test(lisp_result("(random (+ (expt 2 47) 1))")));
+
+	// Bad input from the API side is an error for the model, never a crash.
+	for (let bad of [null, undefined, 42, {}, [], "", "   ", {toString() { throw new Error("boom"); }}]) {
+		let r = run_utility_tool({name: "run_lisp", input: {code: bad}}, "Opus");
+		assert.deepStrictEqual([r.is_error, r.content, r.announce], [true, "Error: code must be a non-empty string: the program to run.", ""]);
+	}
+	assert.strictEqual(run_utility_tool({name: "run_lisp", input: null}, "Opus").is_error, true);
+});
+
+test("lisp: (help) names everything, and what the tool promises is there", () => {
+	let r = lisp.run_lisp("(help)");
+	assert(r.ok && r.value === null && !r.output_cut, "help fits in what a run can print");
+	for (let name of lisp.FUNCTION_NAMES.concat(["define", "lambda", "let", "let*", "letrec", "if", "cond", "case", "and", "or", "when", "unless", "do", "begin", "set!", "quote", "quasiquote"])) {
+		assert(r.output.split(/\s+/).includes(name), `help lists ${name}`);
+	}
+	let {UTILITY_TOOLS} = require("../src/utility_tools");
+	let description = UTILITY_TOOLS.find(t => t.name === "run_lisp").description;
+	for (let name of ["make-hash", "hash-ref", "hash-set!", "hash-update!", "sort", "range", "filter", "fold", "string-split", "string-join", "print", "display", "random", "help"]) {
+		assert(description.includes(name) && lisp.FUNCTION_NAMES.includes(name), `${name} is described and exists`);
+	}
+	assert(description.includes("50,000,000 steps") && description.includes("4,000 characters") && description.includes("10,000 digits"), "the limits it states are the real ones");
+	assert.deepStrictEqual([lisp.LIMITS.steps, lisp.LIMITS.output, lisp.LIMITS.digits], [50000000, 4000, 10000]);
+});
+
+test("run_lisp: the model gets what was printed and the last value; the host gets a line, and the program in full", () => {
+	let run = (code) => run_utility_tool({name: "run_lisp", input: {code}}, "Opus");
+	let r = run("(define (fact n)\n  (if (= n 0) 1 (* n (fact (- n 1)))))\n(print \"thirty:\" (fact 30))\n(fact 5)");
+	assert.strictEqual(r.content, "Printed:\nthirty: 265252859812191058636308480000000\n=> 120");
+	assert.strictEqual(r.summary, "ran a Lisp program, (define (fact n) (if (= n 0) 1 (* n (fact (- n 1))))) (print... (4 lines, 439 steps): => 120");
+	assert.deepStrictEqual([r.is_error, r.announce, r.detail.blocks.length, r.detail.blocks[1]], [false, "", 2, r.content]);
+	assert.strictEqual(run("(+ 1 2)").content, "=> 3");
+	assert.strictEqual(run("(+ 1 2)").summary, "ran a Lisp program, (+ 1 2) (1 line, 3 steps): => 3");
+	assert.strictEqual(run("(print 1)\n(print 2)").content, "Printed:\n1\n2");
+	assert.strictEqual(run("(print 1)\n(print 2)").summary, "ran a Lisp program, (print 1) (print 2) (2 lines, 4 steps): printed 1 2");
+	assert(run("(define x 5)").content.startsWith("The program ran, but printed nothing"));
+	assert.strictEqual(run("(display 1)\n(car 5)").content, "Error on line 2: car needs a pair, but was given 5.\nPrinted before the error:\n1");
+	assert.strictEqual(run("(car 5)").content, "Error: car needs a pair, but was given 5.", "no line number for a one-line program");
+	assert.strictEqual(run("(car 5)").summary, "ran a Lisp program, (car 5) (1 line, 2 steps), error: car needs a pair, but was given 5.");
+	assert.strictEqual(run("(let loop ((i 0)) (if (< i 200000) (loop (+ i 1)) i))").content, "=> 200000", "no word about steps for a run that used few");
+	assert.strictEqual(run("(let loop ((i 0)) (if (< i 1000000) (loop (+ i 1)) i))").content, "=> 1000000\n(Used 9,000,008 of the 50,000,000 steps a run can take.)");
+	r = run("(let loop ((i 0)) (when (< i 3000) (display \"ab\") (loop (+ i 1))))");
+	assert(r.content.endsWith("ab\n(Cut off there: a run can print 4,000 characters.)"));
+	r = run("(range 2000)");
+	assert(r.content.endsWith("... (cut off: the value is longer than 2,000 characters)"));
+	assert(!r.summary.includes("\n") && r.summary.length < 250, "the host's line stays one line");
+});
+
+test("run_lisp in the room: private, like a calculation, with the program kept in the host's transcript", async () => {
+	let cfg = make_cfg({max_turns: 2, farewell_round: false, transcript_dir: temp_dir()});
+	let program = "(define (count-r word)\n  (count (lambda (c) (char=? c #\\r)) (string->list word)))\n`(strawberry ,(count-r \"strawberry\"))";
+	let backend = fake_backend((name, req, n) => {
+		if (name === "Opus" && n === 0) return file_step(tool("run_lisp", {code: program}), tool("run_lisp", {code: "(car '())"}));
+		if (name === "Opus" && n === 1) return speak("Three, by my count.");
+		return speak(`${name} ${n}`);
+	});
+	let room = new_room(cfg, backend, {template: "x", random: () => 0});
+	let files = require("../src/transcript").attach_transcript(room, cfg);
+	await room.run();
+
+	let opus = backend.calls.filter(c => c.name === "Opus")[1].req;
+	let results = opus.messages[opus.messages.length - 1].content.filter(b => b.type === "tool_result");
+	assert.deepStrictEqual(results.map(b => [b.content, b.is_error === true]), [["=> (strawberry 3)", false], ["Error: car needs a list with something in it, but was given ().", true]]);
+	let seen = last_user_text(backend.calls.find(c => c.name === "Sonnet").req);
+	assert(seen.includes("Three, by my count.") && !seen.includes("strawberry") && !seen.includes("Lisp"), "the others see the message, and nothing of the program or its result");
+	assert.deepStrictEqual(turns(room)[0].tool_ops.map(o => [o.tool, o.is_error]), [["run_lisp", false], ["run_lisp", true]]);
+	let md = fs.readFileSync(files.md_path, "utf8");
+	assert(md.includes("> *Opus ran a Lisp program, (define (count-r word) (count (lambda (c) (char=? c #\\r)) (s... (3 lines, 76 steps): => (strawberry 3).*"));
+	assert(md.includes(`<details><summary>The program, and what came back</summary>\n\n\`\`\`\n${program}\n\`\`\`\n\n\`\`\`\n=> (strawberry 3)\n\`\`\`\n\n</details>`), "in full, with a fence its backtick can't close");
+	assert(fs.readFileSync(files.jsonl_path, "utf8").includes("\"tool\":\"run_lisp\""));
+});
+
 test("dice: defaults, ranges, bad input, and a fair spread", () => {
 	let r = run_utility_tool({name: "roll_dice", input: {}}, "Opus", () => 4);
 	assert.strictEqual(r.content, "You rolled a d6: 4. Everyone sees this result.");
@@ -1720,7 +2125,7 @@ test("strict tools: a chosen few, within the API's rules and well inside the gra
 		let strict = all.filter(t => t.strict);
 		assert.deepStrictEqual(strict.map(t => t.name), ["note_to_host", "shuffle", "calculate", "create_envelope", "open_envelope", "peek_envelope", "read_file", "search_files", "write_file", "append_file", "edit_file", "delete_file", "rename_file"]);
 		let unstrict = all.filter(t => !t.strict && (t.input_schema.required || []).length > 0).map(t => t.name);
-		assert.deepStrictEqual(unstrict, ["start_round", "round_action", "deal", "zoom_image", "render_svg", "open_library_item", "reveal_library_item"], "the only tools with required fields that go without");
+		assert.deepStrictEqual(unstrict, ["run_lisp", "start_round", "round_action", "deal", "zoom_image", "render_svg", "open_library_item", "reveal_library_item"], "the only tools with required fields that go without");
 		let optional = 0;
 		let weight = 0;
 		for (let t of strict) {
@@ -1749,6 +2154,8 @@ test("strict tools: a chosen few, within the API's rules and well inside the gra
 test("tools without strict mode: a call missing its fields, or with the wrong kind, gets an error it can act on", async () => {
 	let dir = await make_library(["parable.txt: A parable."], {"parable.txt": PARABLE});
 	let calls = [
+		["run_lisp", {}, "Error: code must be a non-empty string: the program to run."],
+		["run_lisp", {code: ["(+ 1 2)"]}, "Error: code must be a non-empty string: the program to run."],
 		["start_round", {}, "Error: label must be text, 1 to 100 characters."],
 		["start_round", {label: "x", participants: "everyone"}, "Error: participants must be a list of names, e.g. [\"Opus\", \"Sonnet\"]."],
 		["round_action", {}, "Error: action must be \"reveal\", \"abort\" or \"withdraw\"."],
@@ -1765,7 +2172,7 @@ test("tools without strict mode: a call missing its fields, or with the wrong ki
 	let results = [];
 	let backend = fake_backend((name, req, n) => {
 		results.push(...req.messages[req.messages.length - 1].content.filter(b => b.type === "tool_result"));
-		if (name === "Opus" && n < 2) return file_step(...calls.slice(n * 6, n * 6 + 6).map(([tool_name, input]) => tool(tool_name, input)));
+		if (name === "Opus" && n < 2) return file_step(...calls.slice(n * 7, n * 7 + 7).map(([tool_name, input]) => tool(tool_name, input)));
 		return speak(`${name} ${n}`);
 	});
 	let room = new_room(make_cfg({storage_dir: temp_dir(), library_dir: dir, max_turns: 1, farewell_round: false, first_speaker: "Opus"}), backend, {template: "x", random: () => 0});
