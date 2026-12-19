@@ -44,11 +44,14 @@ const LIMITS = {
 	string: 100000,							// Characters in one string.
 	vector: 100000,							// Items in one vector.
 	digits: 10000,							// Decimal digits in a whole number.
+	key: 100000,							// Characters a list or vector comes to, written out as a hash key.
+	error: 2200,							// Characters in an error's message: a little more than a value, which it may quote.
 	output: 4000,							// Characters printed, since the result stays in the model's context for good.
 	value: 2000,							// Characters of the final value.
 };
 
-const MAX_HEX = Math.ceil(LIMITS.digits * Math.log2(10) / 4);		// The digit limit, in hex digits.
+const LIMIT_BITS = LIMITS.digits * Math.log2(10);					// The digit limit, in bits.
+const TOO_BIG = 10n ** BigInt(LIMITS.digits);						// The first whole number with too many digits.
 const BIG_SAFE = BigInt(Number.MAX_SAFE_INTEGER);
 
 const SPECIAL = new Set(["quote", "quasiquote", "unquote", "unquote-splicing", "if", "define", "set!", "lambda", "let", "let*", "letrec", "letrec*",
@@ -93,8 +96,9 @@ function fail(message) {
 }
 
 class Sym {
-	constructor(name) {
+	constructor(name, id = 0) {
 		this.name = name;
+		this.id = id;						// Its number in this run: what stands for it in a hash key, however long its name.
 		this.special = SPECIAL.has(name);
 	}
 }
@@ -148,7 +152,7 @@ class Env {
 		this.parent = parent;
 	}
 
-	get(sym) {
+	find(sym) {								// The value, or undefined if nothing has that name.
 		for (let e = this; e !== null; e = e.parent) {
 			let names = e.names;
 			for (let i = 0; i < names.length; i++) {
@@ -163,7 +167,12 @@ class Env {
 				}
 			}
 		}
-		unknown_name(sym);
+		return undefined;
+	}
+
+	get(sym) {
+		let v = this.find(sym);
+		return v === undefined ? unknown_name(sym) : v;
 	}
 
 	set(sym, value) {
@@ -196,7 +205,7 @@ class Env {
 
 function unknown_name(sym) {
 	let hint = Object.hasOwn(HINTS, sym.name) ? ` (${HINTS[sym.name]})` : "";
-	fail(sym.special ? `"${sym.name}" can't be used here.` : `Unknown name: ${sym.name}${hint}.`);
+	fail(sym.special ? `"${sym.name}" can't be used here.` : `Unknown name: ${shorten(sym.name, 80)}${hint}.`);
 }
 
 // The run in progress: {steps, check_at, max_steps, deadline, heap_limit, stack, callbacks, line,
@@ -228,10 +237,24 @@ function check_limits() {
 	S.check_at = Math.min(S.max_steps + 1, S.steps + 4096);
 }
 
+// The first max characters of a text, and never half of a character that takes two.
+
+function clip(text, max) {
+	if (text.length <= max) {
+		return text;
+	}
+	let last = text.charCodeAt(max - 1);
+	return text.slice(0, last >= 0xd800 && last <= 0xdbff ? max - 1 : max);
+}
+
+function shorten(text, max) {				// For quoting something from the program in a message.
+	return text.length > max ? `${clip(text, max)}...` : text;
+}
+
 function intern(name) {
 	let s = S.symbols.get(name);
 	if (!s) {
-		s = new Sym(name);
+		s = new Sym(name, S.symbols.size + 1);
 		S.symbols.set(name, s);
 	}
 	return s;
@@ -262,9 +285,11 @@ function parse_number(text) {
 	return Number(text);
 }
 
-// first_line: one less than the number the pairs of this text's first line are stamped with,
-// which is how run_lisp tells a file's lines from those of the code that follows it. Messages
-// about the text itself count from 1.
+// Every pair of a list is stamped with the line its item starts on, so that anything in the
+// program can be placed, a bare name included (a symbol itself can't hold a place: the same one
+// stands for every use of its name). first_line is one less than the number the first line's
+// pairs are stamped with, which is how run_lisp tells a file's lines from those of the code that
+// follows it. Messages about the text itself count from 1.
 
 function read_program(src, first_line = 0) {
 
@@ -375,6 +400,7 @@ function read_program(src, first_line = 0) {
 	function read_list(close, start) {
 		nest();
 		let items = [];
+		let lines = [];							// Where each item starts.
 		let tail = NIL;
 		for (;;) {
 			skip();
@@ -406,12 +432,13 @@ function read_program(src, first_line = 0) {
 				pos++;
 				break;
 			}
+			lines.push(line);
 			items.push(read_form());
 		}
 		depth--;
-		let list = list_from(items, tail);
-		if (list instanceof Pair) {
-			list.line = start + first_line;
+		let list = tail;
+		for (let i = items.length - 1; i >= 0; i--) {
+			list = new Pair(items[i], list, (i === 0 ? start : lines[i]) + first_line);		// The first pair is the whole form's, so it has the bracket's line.
 		}
 		return list;
 	}
@@ -420,7 +447,7 @@ function read_program(src, first_line = 0) {
 		nest();
 		let form = read_form();
 		depth--;
-		return new Pair(intern(name), new Pair(form, NIL), start + first_line);
+		return new Pair(intern(name), new Pair(form, NIL, start + first_line), start + first_line);
 	}
 
 	function read_form() {
@@ -459,8 +486,12 @@ function read_program(src, first_line = 0) {
 		if (c === "#" && src[pos + 1] === "(") {
 			pos += 2;
 			let items = [];
-			for (let p = read_list(")", start); p instanceof Pair; p = p.cdr) {
+			let p = read_list(")", start);
+			for (; p instanceof Pair; p = p.cdr) {
 				items.push(p.car);
+			}
+			if (p !== NIL) {
+				fail(`The vector on line ${start} has a "." in it, which only a list can.`);
 			}
 			return items;
 		}
@@ -502,7 +533,9 @@ function read_program(src, first_line = 0) {
 			return n;
 		}
 		if (/^[+-]?\d+\/\d+$/.test(text)) {
-			fail(`There are no fractions here: for ${text} on line ${line}, write (/ ${text.replace("/", " ")}).`);
+			fail(text.length > 40
+				? `There are no fractions here: for the one on line ${line}, write (/ a b).`
+				: `There are no fractions here: for ${text} on line ${line}, write (/ ${text.replace("/", " ")}).`);
 		}
 		if (text[0] === "#" || text === ".") {
 			fail(`"${text.slice(0, 20)}" on line ${line} isn't something this Lisp reads.`);
@@ -510,13 +543,13 @@ function read_program(src, first_line = 0) {
 		return intern(text);
 	}
 
-	let forms = [];
+	let forms = [];								// {form, line} for each form at the top.
 	for (;;) {
 		skip();
 		if (pos >= src.length) {
 			return forms;
 		}
-		forms.push(read_form());
+		forms.push({line: line + first_line, form: read_form()});
 	}
 }
 
@@ -591,7 +624,7 @@ function show(value, write = true, max = LIMITS.value) {
 			return;
 		}
 		if (length + s.length > max) {
-			parts.push(s.slice(0, max - length));
+			parts.push(clip(s, max - length));
 			length = max;
 			cut = true;
 		} else {
@@ -692,7 +725,7 @@ function emit(text) {
 	let room = LIMITS.output - S.out_len;
 	if (text.length > room) {
 		S.out_cut = true;
-		text = text.slice(0, room);
+		text = clip(text, room);
 	}
 	if (text) {
 		S.out.push(text);
@@ -731,7 +764,7 @@ function norm(b) {
 	if (b >= -BIG_SAFE && b <= BIG_SAFE) {
 		return Number(b);
 	}
-	if (hex_len(b) > MAX_HEX + 1) {
+	if (b >= TOO_BIG || b <= -TOO_BIG) {
 		fail(`A whole number grew past ${LIMITS.digits.toLocaleString("en-US")} digits, which is the limit.`);
 	}
 	return b;
@@ -871,10 +904,14 @@ function expt(a, b) {
 		if (a == -1) {
 			return BigInt(b) % 2n === 0n ? 1 : -1;
 		}
-		let bits = (typeof a === "bigint" ? hex_len(a) * 4 : Math.log2(Math.abs(a))) * Number(b);
-		if (!(bits <= MAX_HEX * 4 + 8)) {
+		// Refused before any work only if it's certain not to fit: its size is at least this many
+		// bits. Anything else is worked out, at most a few percent over the limit, and norm decides.
+		let hex = typeof a === "bigint" ? hex_len(a < 0n ? -a : a) : 0;
+		let least = (typeof a === "bigint" ? (hex - 1) * 4 : Math.log2(Math.abs(a)) * (1 - 1e-12)) * Number(b);
+		if (!(least <= LIMIT_BITS)) {
 			fail(`(expt ${brief(a, 30)} ${brief(b, 30)}) would have more than ${LIMITS.digits.toLocaleString("en-US")} digits, which is the limit for a whole number.`);
 		}
+		let bits = (typeof a === "bigint" ? hex * 4 : Math.log2(Math.abs(a))) * Number(b);
 		tick(Math.floor(bits * bits / 65536));
 		return norm(BigInt(a) ** BigInt(b));
 	}
@@ -984,13 +1021,14 @@ function parse_radix(text, radix) {
 	if (!m) {
 		return null;
 	}
-	if (m[2].length * Math.log2(radix) > MAX_HEX * 4 + 8) {
+	let digits = m[2].replace(/^0+(?=.)/, "");
+	if ((digits.length - 1) * Math.log2(radix) > LIMIT_BITS) {		// Certain not to fit; otherwise norm decides.
 		fail(`A whole number can have at most ${LIMITS.digits.toLocaleString("en-US")} digits.`);
 	}
 	let big = BigInt(radix);
 	let n = 0n;
-	tick(m[2].length + Math.floor(m[2].length ** 2 / 256));		// Each digit multiplies everything so far.
-	for (let c of m[2].toLowerCase()) {
+	tick(m[2].length + Math.floor(digits.length ** 2 / 256));		// Each digit multiplies everything so far.
+	for (let c of digits.toLowerCase()) {
 		let d = c >= "a" ? c.charCodeAt(0) - 87 : c.charCodeAt(0) - 48;
 		if (d >= radix) {
 			return null;
@@ -1058,7 +1096,10 @@ function is_equal(a, b) {
 
 // What a hash table keeps an entry under. Numbers, booleans and symbols are their own keys, and
 // a string is marked as one. A list or vector is written out in full, so two that are equal?
-// find the same entry.
+// find the same entry: each part with a mark for its kind, so that nothing of one kind can pass
+// for another (a big whole number and a double print alike, but aren't equal), a string with its
+// length, and a symbol as its number in this run, which is short whatever its name. The whole
+// has a limit, checked as it grows, so no key is ever built that's too big to keep.
 
 function hash_key(key) {
 	if (typeof key === "string") {
@@ -1069,47 +1110,77 @@ function hash_key(key) {
 		return key;
 	}
 	if (key instanceof Pair || key === NIL || Array.isArray(key)) {
-		let parts = [];
-		key_part(key, parts, 0);
-		return parts.join("");
+		let out = {parts: [], length: 0};
+		key_part(key, out, 0);
+		return out.parts.join("");
 	}
 	fail(`A hash key must be a number, string, symbol or boolean, or a list or vector of those, but was given ${brief(key)}.`);
 }
 
+function key_put(out, text) {
+	out.length += text.length;
+	if (out.length > LIMITS.key) {
+		fail(`A list or vector used as a hash key comes to more than ${LIMITS.key.toLocaleString("en-US")} characters written out, which is the limit.`);
+	}
+	out.parts.push(text);
+}
+
 function key_part(k, out, depth) {
 	tick(1);
-	if (typeof k === "number" || typeof k === "bigint") {
-		out.push("n", typeof k === "bigint" ? fmt_num(k) : String(k), " ");
+	if (typeof k === "number") {
+		key_put(out, `n${k} `);
+	} else if (typeof k === "bigint") {
+		key_put(out, `b${fmt_num(k)} `);
 	} else if (typeof k === "string") {
 		tick(k.length >> 3);
-		out.push("s", String(k.length), ":", k);		// With its length, so no string can pass for anything else.
+		key_put(out, `s${k.length}:`);				// With its length, so no string can pass for anything else.
+		key_put(out, k);
 	} else if (typeof k === "boolean") {
-		out.push(k ? "t" : "f");
+		key_put(out, k ? "t" : "f");
 	} else if (k instanceof Sym) {
-		out.push("y", String(k.name.length), ":", k.name);
+		key_put(out, `y${k.id} `);
 	} else if (k === NIL) {
-		out.push("()");
+		key_put(out, "()");
 	} else if (depth >= 50) {
 		fail("A list or vector nested more than 50 deep can't be a hash key.");
 	} else if (k instanceof Pair) {
-		out.push("(");
+		key_put(out, "(");
 		for (; k instanceof Pair; k = k.cdr) {
 			key_part(k.car, out, depth + 1);
 		}
 		if (k !== NIL) {
-			out.push(".");
+			key_put(out, ".");
 			key_part(k, out, depth + 1);
 		}
-		out.push(")");
+		key_put(out, ")");
 	} else if (Array.isArray(k)) {
-		out.push("[");
+		key_put(out, "[");
 		for (let item of k) {
 			key_part(item, out, depth + 1);
 		}
-		out.push("]");
+		key_put(out, "]");
 	} else {
 		fail(`A hash key must be a number, string, symbol or boolean, or a list or vector of those, but one held ${brief(k)}.`);
 	}
+}
+
+// A key as the table keeps it: with a copy in place of any vector, so that changing the vector
+// afterwards doesn't change the key, which would then no longer find its own entry. Only for a
+// key that hash_key has taken, so it's neither too big nor too deep.
+
+function key_copy(k) {
+	if (Array.isArray(k)) {
+		return k.map(key_copy);
+	}
+	if (!(k instanceof Pair)) {
+		return k;
+	}
+	let items = [];
+	let p = k;
+	for (; p instanceof Pair; p = p.cdr) {
+		items.push(key_copy(p.car));
+	}
+	return list_from(items, key_copy(p));
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -1182,11 +1253,23 @@ function hidden_name(name) {					// A name no program can write, for a value the
 	return sym;
 }
 
+// The same name twice among a function's parameters, or the bindings of one let, would leave it
+// unclear which value it has.
+
+function no_repeats(names, x) {
+	for (let i = 1; i < names.length; i++) {
+		if (names.indexOf(names[i]) < i) {
+			fail(`"${shorten(names[i].name, 60)}" is named twice: ${brief(x, 120)}`);
+		}
+	}
+	return names;
+}
+
 function compile_each(list, x) {
 	let nodes = [];
 	let p = list;
 	for (; p instanceof Pair; p = p.cdr) {
-		nodes.push(compile(p.car));
+		nodes.push(compile(p.car, p.line));
 	}
 	if (p !== NIL) {
 		malformed(x);
@@ -1215,34 +1298,38 @@ function compile_lambda(name, params, body, x) {
 	if (!(body instanceof Pair)) {
 		fail(`A function needs a body: ${brief(x, 120)}`);
 	}
-	let n = lambda(names, seq(compile_each(body, x)), name);
+	let n = lambda(no_repeats(names, x), seq(compile_each(body, x)), name);
 	n.b = p !== NIL;
 	return n;
 }
 
-// The bindings of a let or a do: ((name init) ...), or ((name init step) ...) for a do.
+// The bindings of a let or a do: ((name init) ...), or ((name init step) ...) for a do. A let*
+// may bind a name again, each binding being a let of its own; the others may not.
 
-function compile_bindings(list, x, with_steps = false) {
+function compile_bindings(list, x, with_steps = false, repeats = false) {
 	let names = [];
 	let inits = [];
 	let steps = [];
 	let b = list;
 	for (; b instanceof Pair; b = b.cdr) {
-		let parts = [];
+		let parts = [];								// The pair holding each part, which knows its line.
 		let q = b.car;
 		for (; q instanceof Pair; q = q.cdr) {
-			parts.push(q.car);
+			parts.push(q);
 		}
 		if (q !== NIL || parts.length < 1 || parts.length > (with_steps ? 3 : 2)) {
 			malformed(x);
 		}
-		let name = check_name(parts[0], x);
+		let name = check_name(parts[0].car, x);
 		names.push(name);
-		inits.push(parts.length > 1 ? named(compile(parts[1]), name) : constant(VOID));
-		steps.push(parts.length > 2 ? compile(parts[2]) : new Node(REF, name));
+		inits.push(parts.length > 1 ? named(compile(parts[1].car, parts[1].line), name) : constant(VOID));
+		steps.push(parts.length > 2 ? compile(parts[2].car, parts[2].line) : new Node(REF, name));
 	}
 	if (b !== NIL) {
 		malformed(x);
+	}
+	if (!repeats) {
+		no_repeats(names, x);
 	}
 	return {names, inits, steps};
 }
@@ -1254,14 +1341,22 @@ function named(node, name) {					// A function takes the name it's first given, 
 	return node;
 }
 
-function compile(x) {
-	if (x instanceof Sym) {
-		if (x.special) {
-			fail(`"${x.name}" can't be used here.`);
-		}
-		return new Node(REF, x);
-	}
+// line: where x is in the program, from the pair that holds it; a list knows its own. A name's
+// node keeps it, so a name that turns out to be unknown is reported where it's written.
+
+function compile(x, line = 0) {
 	if (!(x instanceof Pair)) {
+		if (line !== 0) {
+			S.line = line;
+		}
+		if (x instanceof Sym) {
+			if (x.special) {
+				fail(`"${x.name}" can't be used here.`);
+			}
+			let n = new Node(REF, x);
+			n.line = S.line;
+			return n;
+		}
 		if (x === NIL) {
 			fail("() isn't an expression. For the empty list, write '().");
 		}
@@ -1271,16 +1366,16 @@ function compile(x) {
 	if (x.line !== 0) {
 		S.line = x.line;
 	}
-	let line = S.line;
+	let here = S.line;
 	let n;
 	if (x.car instanceof Sym && x.car.special) {
 		n = compile_special(x.car.name, x, x.cdr);
 	} else {
-		n = call(compile(x.car), compile_each(x.cdr, x));
+		n = call(compile(x.car, x.line), compile_each(x.cdr, x));
 		n.src = x;
 	}
 	if (n.line === 0) {
-		n.line = line;
+		n.line = here;
 	}
 	S.line = outer;
 	return n;
@@ -1327,14 +1422,14 @@ function compile_special(name, x, p) {
 			if (!(p.cdr instanceof Pair) || p.cdr.cdr !== NIL) {
 				malformed(x);
 			}
-			return new Node(DEFINE, sym, named(compile(p.cdr.car), sym));
+			return new Node(DEFINE, sym, named(compile(p.cdr.car, p.cdr.line), sym));
 		}
 
 		case "set!":
 			if (!(p instanceof Pair) || !(p.cdr instanceof Pair) || p.cdr.cdr !== NIL) {
 				malformed(x);
 			}
-			return new Node(SET, check_name(p.car, x), compile(p.cdr.car));
+			return new Node(SET, check_name(p.car, x), compile(p.cdr.car, p.cdr.line));
 
 		case "lambda":
 			if (!(p instanceof Pair)) {
@@ -1365,7 +1460,7 @@ function compile_special(name, x, p) {
 			if (!(p instanceof Pair)) {
 				malformed(x);
 			}
-			let {names, inits} = compile_bindings(p.car, x);
+			let {names, inits} = compile_bindings(p.car, x, false, true);
 			let n = compile_body(p.cdr, x);
 			for (let i = names.length - 1; i >= 0; i--) {
 				n = call(lambda([names[i]], n), [inits[i]]);
@@ -1403,16 +1498,16 @@ function compile_special(name, x, p) {
 					}
 					n = compile_body(body, x);
 				} else if (body === NIL) {				// (test): the test's own value, if it's true.
-					n = new Node(OR, [compile(test), n || constant(VOID)]);
+					n = new Node(OR, [compile(test, clauses[i].line), n || constant(VOID)]);
 				} else if (body.car === S.sym_arrow) {	// (test => f): f is called with the test's value.
 					if (!(body.cdr instanceof Pair) || body.cdr.cdr !== NIL) {
 						malformed(x);
 					}
 					let held = hidden_name("cond");
 					let ref = () => new Node(REF, held);
-					n = call(lambda([held], new Node(IF, ref(), call(compile(body.cdr.car), [ref()]), n)), [compile(test)]);
+					n = call(lambda([held], new Node(IF, ref(), call(compile(body.cdr.car, body.cdr.line), [ref()]), n)), [compile(test, clauses[i].line)]);
 				} else {
-					n = new Node(IF, compile(test), compile_body(body, x), n);
+					n = new Node(IF, compile(test, clauses[i].line), compile_body(body, x), n);
 				}
 			}
 			return n || constant(VOID);
@@ -1450,7 +1545,7 @@ function compile_special(name, x, p) {
 				}
 				n = new Node(IF, call(constant(CASE_MATCH), [new Node(REF, held), constant(choices)]), compile_body(clauses[i].cdr, x), n);
 			}
-			return call(lambda([held], n || constant(VOID)), [compile(p.car)]);
+			return call(lambda([held], n || constant(VOID)), [compile(p.car, p.line)]);
 		}
 
 		case "and":
@@ -1464,8 +1559,9 @@ function compile_special(name, x, p) {
 			if (!(p instanceof Pair)) {
 				malformed(x);
 			}
+			let test = compile(p.car, p.line);
 			let body = seq(compile_each(p.cdr, x));
-			return name === "when" ? new Node(IF, compile(p.car), body, null) : new Node(IF, compile(p.car), constant(VOID), body);
+			return name === "when" ? new Node(IF, test, body, null) : new Node(IF, test, constant(VOID), body);
 		}
 
 		case "do": {									// (do ((name init step)...) (test result...) body...), as a function that calls itself.
@@ -1477,7 +1573,7 @@ function compile_special(name, x, p) {
 			let body = compile_each(p.cdr.cdr, x);
 			body.push(call(new Node(REF, self), steps));
 			let end = p.cdr.car;
-			return call(lambda(names, new Node(IF, compile(end.car), seq(compile_each(end.cdr, x)), seq(body)), "do", self), inits);
+			return call(lambda(names, new Node(IF, compile(end.car, end.line), seq(compile_each(end.cdr, x)), seq(body)), "do", self), inits);
 		}
 
 		case "assert": {
@@ -1500,9 +1596,9 @@ function compile_special(name, x, p) {
 // them, which stay as they are.
 
 function compile_quasi(x, level) {
-	if (Array.isArray(x)) {
+	if (Array.isArray(x)) {							// As a list, then made a vector again: now, if nothing in it needs working out.
 		let n = compile_quasi(list_from(x), level);
-		return n.op === CONST ? constant(x) : call(constant(TO_VECTOR), [n]);
+		return n.op === CONST ? constant(TO_VECTOR.fn([n.a])) : call(constant(TO_VECTOR), [n]);
 	}
 	if (!(x instanceof Pair)) {
 		return constant(x);
@@ -1512,7 +1608,7 @@ function compile_quasi(x, level) {
 			malformed(x);
 		}
 		if (x.car === S.sym_unquote && level === 1) {
-			return compile(x.cdr.car);
+			return compile(x.cdr.car, x.cdr.line);
 		}
 		return quasi_cons(constant(x.car), quasi_cons(compile_quasi(x.cdr.car, level + (x.car === S.sym_quasiquote ? 1 : -1)), constant(NIL)));
 	}
@@ -1536,7 +1632,7 @@ function compile_quasi(x, level) {
 			if (!(item.cdr instanceof Pair) || item.cdr.cdr !== NIL) {
 				malformed(item);
 			}
-			n = call(constant(SPLICE), [compile(item.cdr.car), n]);
+			n = call(constant(SPLICE), [compile(item.cdr.car, item.cdr.line), n]);
 		} else {
 			n = quasi_cons(compile_quasi(item, level), n);
 		}
@@ -1608,6 +1704,8 @@ function call_prim(f, args) {
 
 // Works through a call's operands, the function first, taking the simple ones (names and
 // constants) as it goes. Returns the next one that needs evaluating, or null when all are in.
+// Each argument costs a step, charged through tick whenever it stops, so that a call can't hold
+// thousands of values it hasn't paid for while something inside it is evaluated.
 
 function next_operand(f) {
 	let node = f.node;
@@ -1617,7 +1715,7 @@ function next_operand(f) {
 	if (i === 0) {
 		let fn = node.a;
 		if (fn.op === REF) {
-			f.fn = env.get(fn.a);
+			f.fn = lookup(env, fn);
 		} else if (fn.op === CONST) {
 			f.fn = fn.a;
 		} else {
@@ -1625,20 +1723,33 @@ function next_operand(f) {
 		}
 		i = 1;
 	}
+	let from = i;
 	for (; i <= args.length; i++) {
 		let a = args[i - 1];
 		if (a.op === REF) {
-			f.vals.push(env.get(a.a));
+			f.vals.push(lookup(env, a));
 		} else if (a.op === CONST) {
 			f.vals.push(a.a);
 		} else {
 			f.i = i;
+			tick(i - from + 1);						// Those taken, and this one: paid before anything more is evaluated or kept.
 			return a;
 		}
 	}
 	f.i = i;
-	S.steps += args.length;
+	tick(i - from);
 	return null;
+}
+
+function lookup(env, ref) {
+	let v = env.find(ref.a);
+	if (v === undefined) {
+		if (ref.line !== 0) {
+			S.line = ref.line;
+		}
+		unknown_name(ref.a);
+	}
+	return v;
 }
 
 // Makes a call. A built-in's value comes straight back; for one of the program's own functions,
@@ -1650,6 +1761,7 @@ function invoke(fn, args, node) {
 		if (args.length < 2) {
 			fail(`apply takes at least 2 arguments, but was given ${args.length}.`);
 		}
+		tick(args.length);							// For the copy, which the list's own items don't cover.
 		fn = args[0];
 		args = args.slice(1, -1).concat(items_of(args[args.length - 1], "apply"));
 	}
@@ -1827,7 +1939,11 @@ const PRIMS = new Map();
 
 const CONS = new Prim("cons", 2, 2, (a) => new Pair(a[0], a[1]));
 const SPLICE = new Prim(",@", 2, 2, (a) => list_from(items_of(a[0], ",@"), a[1]));
-const TO_VECTOR = new Prim("vector", 1, 1, (a) => items_of(a[0], "vector"));
+const TO_VECTOR = new Prim("vector", 1, 1, (a) => {
+	let items = items_of(a[0], "vector");
+	new_vector_size("A vector", items.length);
+	return items;
+});
 const CASE_MATCH = new Prim("case", 2, 2, (a) => {
 	tick(a[1].length);
 	return a[1].includes(a[0]);
@@ -1979,7 +2095,7 @@ def("square", 1, 1, (a) => arith("*", a[0], a[0]));
 def("gcd", 0, Infinity, (a) => a.reduce((x, y) => gcd(x, y), 0));
 def("lcm", 0, Infinity, (a) => a.reduce((x, y) => {
 	let g = gcd(x, y);
-	let m = g == 0 ? 0 : int_op("quotient", arith("*", x, y), g);
+	let m = g == 0 ? 0 : arith("*", int_op("quotient", x, g), y);		// Divided first, so nothing on the way is bigger than the answer.
 	return m < 0 ? arith("-", 0, m) : m;
 }, 1));
 
@@ -2344,6 +2460,7 @@ def("reduce", 3, 3, (a) => {
 
 def("apply", 2, Infinity, (a) => {						// Reached only when apply is itself handed to a built-in: see invoke.
 	let f = need_fn("apply", a[0]);
+	tick(a.length);
 	return apply_fn(f, a.slice(1, -1).concat(items_of(a[a.length - 1], "apply")));
 });
 
@@ -2393,18 +2510,33 @@ def("list-index", 2, 2, (a) => {
 	return i < 0 ? false : i;
 });
 
-// (range n) is 0 to n-1; (range a b) is a to b-1; (range a b step) goes by step.
+// (range n) is 0 to n-1; (range a b) is a to b-1; (range a b step) goes by step. With whole
+// numbers the count and every term are worked out exactly, however near they come to the edge of
+// what a double holds.
 
 function number_run(who, start, count, step) {
 	if (!Number.isInteger(count) || count < 0 || count > LIMITS.vector * 10) {
 		fail(`${who} would make ${brief(count)} numbers; it can make from 0 to ${(LIMITS.vector * 10).toLocaleString("en-US")}.`);
 	}
 	tick(count);
+	let exact = Number.isSafeInteger(start) && Number.isSafeInteger(step);
 	let out = [];
 	for (let i = 0; i < count; i++) {
-		out.push(start + i * step);
+		out.push(exact ? arith("+", start, arith("*", i, step)) : start + i * step);
 	}
 	return list_from(out);
+}
+
+function range_count(start, end, step) {
+	if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || !Number.isSafeInteger(step)) {
+		return Math.max(0, Math.ceil((end - start) / step));
+	}
+	let distance = BigInt(end) - BigInt(start);
+	let by = BigInt(step);
+	if (distance === 0n || (distance > 0n) !== (by > 0n)) {
+		return 0;
+	}
+	return Number(distance / by + (distance % by === 0n ? 0n : 1n));
 }
 
 def("range", 1, 3, (a) => {
@@ -2418,7 +2550,7 @@ def("range", 1, 3, (a) => {
 	if (step === 0) {
 		fail("range needs a step other than 0.");
 	}
-	return number_run("range", start, Math.max(0, Math.ceil((end - start) / step)), step);
+	return number_run("range", start, range_count(start, end, step), step);
 });
 
 def("iota", 1, 3, (a) => {
@@ -2533,7 +2665,9 @@ def("vector-for-each", 2, 2, (a) => {
 });
 
 // Strings. Positions and lengths count UTF-16 units, as JavaScript does, so they cost nothing to
-// find; string->list and string-for-each go by whole characters.
+// find: a character outside the basic plane (most emoji) takes two positions, and string-ref
+// gives the whole character at either. string->list and string-for-each go by whole characters.
+// substring can still cut one in half; whatever leaves a run is made well-formed (see run_lisp).
 
 function is_char(x) {
 	return typeof x === "string" && (x.length === 1 || (x.length === 2 && x.codePointAt(0) > 0xffff));
@@ -2551,7 +2685,12 @@ def("char?", 1, 1, (a) => is_char(a[0]));
 def("string-length", 1, 1, (a) => need_string("string-length", a[0]).length);
 def("string-ref", 2, 2, (a) => {
 	let s = need_string("string-ref", a[0]);
-	return String.fromCodePoint(s.codePointAt(need_index("string-ref", a[1], 0, s.length - 1, "a position")));
+	let i = need_index("string-ref", a[1], 0, s.length - 1, "a position");
+	let c = s.charCodeAt(i);
+	if (c >= 0xdc00 && c <= 0xdfff && i > 0 && s.codePointAt(i - 1) > 0xffff) {
+		i--;										// The second position of a character that takes two: the same character.
+	}
+	return String.fromCodePoint(s.codePointAt(i));
 });
 def("substring", 2, 3, (a) => {
 	let s = need_string("substring", a[0]);
@@ -2676,7 +2815,14 @@ for (let [name, re] of [["char-alphabetic?", /^\p{L}$/u], ["char-numeric?", /^\p
 def("make-hash make-hash-table make-equal-hashtable", 0, 0, () => new Hash());
 def("hash? hash-table?", 1, 1, (a) => a[0] instanceof Hash);
 def("hash-set! hash-table-set!", 3, 3, (a) => {
-	need_hash("hash-set!", a[0]).map.set(hash_key(a[1]), [a[1], a[2]]);
+	let map = need_hash("hash-set!", a[0]).map;
+	let key = hash_key(a[1]);
+	let entry = map.get(key);
+	if (entry) {
+		entry[1] = a[2];
+	} else {
+		map.set(key, [key_copy(a[1]), a[2]]);
+	}
 	return VOID;
 });
 
@@ -2698,7 +2844,8 @@ def("hash-update! hash-table-update! hash-table-update!/default", 3, 4, (a) => {
 	let f = need_fn("hash-update!", a[2]);
 	let key = hash_key(a[1]);
 	let entry = h.map.get(key);
-	h.map.set(key, [a[1], apply_fn(f, [entry ? entry[1] : hash_default("hash-update!", a, 3)])]);
+	let value = apply_fn(f, [entry ? entry[1] : hash_default("hash-update!", a, 3)]);
+	h.map.set(key, [entry ? entry[0] : key_copy(a[1]), value]);
 	return VOID;
 });
 def("hash-has-key? hash-table-exists? hash-table-contains?", 2, 2, (a) => need_hash("hash-has-key?", a[0]).map.has(hash_key(a[1])));
@@ -2818,7 +2965,7 @@ def("error", 0, Infinity, (a) => {
 		length += text.length + 1;
 		parts.push(text);
 	}
-	fail(`The program raised an error: ${parts.join(" ").slice(0, LIMITS.value) || "(no message)"}`);
+	fail(`The program raised an error: ${clip(parts.join(" "), LIMITS.value) || "(no message)"}`);
 });
 
 def("help", 0, 0, () => {
@@ -2840,6 +2987,13 @@ function count_lines(code) {
 //
 // opts.file, {name, text}, is a program to run first, in the same run: what it defines is there
 // for the code, which is then optional. opts.random_int, max_steps and seconds are for tests.
+
+// Text on its way out of a run, well-formed: half of a two-unit character (which substring can
+// make) becomes the replacement character, since such text can't be sent to an API.
+
+function sound(text) {
+	return text.isWellFormed() ? text : text.toWellFormed();
+}
 
 const CODE_LINES = 1000000;					// With a file, the code's lines are numbered from here: more than any file has.
 
@@ -2902,7 +3056,7 @@ function run_lisp(code, opts = {}) {
 			fail(file && code === null ? `${file.name} has no program in it.` : "The program has nothing in it but comments.");
 		}
 
-		let nodes = forms.map(compile);			// All of it first, so nothing runs if any of it is malformed.
+		let nodes = forms.map(f => compile(f.form, f.line));		// All of it first, so nothing runs if any of it is malformed.
 		run.line = 0;
 
 		let env = new Env([], [], null);
@@ -2918,7 +3072,8 @@ function run_lisp(code, opts = {}) {
 			value = exec(node, env);
 		}
 		let shown = value === VOID ? null : show(value, true, LIMITS.value);
-		return {ok: true, output: run.out.join(""), output_cut: run.out_cut, value: shown ? shown.text : null, value_cut: shown ? shown.cut : false, steps: run.steps};
+		check_limits();							// Once more, for whatever the last steps and showing the value added.
+		return {ok: true, output: sound(run.out.join("")), output_cut: run.out_cut, value: shown ? sound(shown.text) : null, value_cut: shown ? shown.cut : false, steps: run.steps};
 
 	} catch (error) {
 		let message;
@@ -2935,11 +3090,14 @@ function run_lisp(code, opts = {}) {
 		}
 		let in_code = !file || run.line > CODE_LINES;
 		let source = run.reading || (run.line > 0 ? (in_code ? "code" : "file") : null);
-		return {ok: false, error: message, line: file && in_code && run.line > 0 ? run.line - CODE_LINES : run.line, source,
-			output: run.out.join(""), output_cut: run.out_cut, steps: run.steps, bug};
+		if (message.length > LIMITS.error) {		// Whatever a message quotes, it can't be longer than this.
+			message = `${clip(message, LIMITS.error)}... (the message is cut off there)`;
+		}
+		return {ok: false, error: sound(message), line: file && in_code && run.line > 0 ? run.line - CODE_LINES : run.line, source,
+			output: sound(run.out.join("")), output_cut: run.out_cut, steps: run.steps, bug};
 	} finally {
 		S = outer;
 	}
 }
 
-module.exports = {run_lisp, count_lines, LIMITS, FUNCTION_NAMES: [...PRIMS.keys()], SPECIAL_FORMS: [...SPECIAL]};
+module.exports = {run_lisp, count_lines, clip, LIMITS, FUNCTION_NAMES: [...PRIMS.keys()], SPECIAL_FORMS: [...SPECIAL]};

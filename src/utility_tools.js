@@ -13,7 +13,7 @@
 
 const crypto = require("crypto");
 const {calculate, NAMES_HELP} = require("./calc");
-const {run_lisp, count_lines, LIMITS: LISP_LIMITS} = require("./lisp");
+const {run_lisp, count_lines, clip, LIMITS: LISP_LIMITS} = require("./lisp");
 const {error_message} = require("./storage");
 
 const thousands = (n) => n.toLocaleString("en-US");
@@ -595,9 +595,14 @@ function deal(envelopes, actor_name, input, roster, random_int) {
 
 function run_program(input, random_int, storages) {
 
+	// For the host's line, which goes to a terminal: one line, cut between characters, and with
+	// any control character spelt out, so that nothing a program makes can move the cursor,
+	// change colours or hide what follows.
+
 	let one_line = (text, max) => {
 		let flat = text.trim().replace(/\s+/g, " ");
-		return flat.length > max ? `${flat.slice(0, max)}...` : flat;
+		flat = flat.length > max ? `${clip(flat, max)}...` : flat;
+		return flat.toWellFormed().replace(/[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, c => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
 	};
 
 	// The file, if one was named.
@@ -630,7 +635,9 @@ function run_program(input, random_int, storages) {
 	let lines = (file && file.text.trim() ? count_lines(file.text) : 0) + (code ? count_lines(code) : 0);
 	let sources = [file ? `${file.name}${in_folder}` : "", code ? one_line(code, 60) : ""].filter(Boolean);
 	let what = `a Lisp program${sources.length > 0 ? `, ${sources.join(", then ")} (${lines === 1 ? "1 line" : `${lines} lines`}, ${thousands(r.steps)} step${r.steps === 1 ? "" : "s"})` : ""}`;
-	let printed = r.output ? `${r.output.replace(/\n+$/, "")}${r.output_cut ? `\n(Cut off there: a run can print ${thousands(LISP_LIMITS.output)} characters.)` : ""}` : "";
+	// What was printed, less the one line break that ends it; any others were meant. null if nothing was.
+
+	let printed = r.output ? `${r.output.replace(/\n$/, "")}${r.output_cut ? `\n(Cut off there: a run can print ${thousands(LISP_LIMITS.output)} characters.)` : ""}` : null;
 
 	// For the host: the file as it was when it ran (unless it's long), the code, and the result.
 
@@ -660,7 +667,7 @@ function run_program(input, random_int, storages) {
 			where = ` on line ${r.line}`;
 		}
 		let hint = !file && !code && storages && storages.private ? " Or give filename, to run a program saved in a folder." : "";
-		let content = `Error${where}: ${r.error}${hint}${printed ? `\nPrinted before the error:\n${printed}` : ""}`;
+		let content = `Error${where}: ${r.error}${hint}${printed !== null ? `\nPrinted before the error:\n${printed}` : ""}`;
 		return {
 			content,
 			is_error: true,
@@ -673,7 +680,7 @@ function run_program(input, random_int, storages) {
 	}
 
 	let parts = [];
-	if (printed) {
+	if (printed !== null) {
 		parts.push(`Printed:\n${printed}`);
 	}
 	if (r.value !== null) {
@@ -689,7 +696,7 @@ function run_program(input, random_int, storages) {
 		content: parts.join("\n"),
 		is_error: false,
 		detail: detail(parts.join("\n")),
-		summary: `ran ${what}: ${r.value !== null ? `=> ${one_line(r.value, 80)}` : (printed ? `printed ${one_line(printed, 80)}` : "no output")}`,
+		summary: `ran ${what}: ${r.value !== null ? `=> ${one_line(r.value, 80)}` : (printed !== null ? `printed ${one_line(printed, 80) || "a blank line"}` : "no output")}`,
 		announce: "",
 	};
 }

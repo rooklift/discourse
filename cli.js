@@ -60,6 +60,13 @@ function paint(s, code) {
 	return USE_COLOR ? `\x1b[${code}m${s}\x1b[0m` : s;
 }
 
+// A tool's summary can quote what a model wrote (a label, a program, its result), so control
+// characters in it are spelt out instead of being sent to the terminal.
+
+function plain(s) {
+	return s.replace(/[\u0000-\u001f\u007f-\u009f]/g, c => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}
+
 function dim(s) {
 	return paint(s, 2);
 }
@@ -221,7 +228,7 @@ async function main() {
 					: `[From the library: ${it.name}${unlabelled}, about ${it.tokens} tokens]`));
 			}
 		} else if (entry.kind === "tool_op") {
-			print(paint(`(${entry.author} ${entry.summary})`, entry.is_error ? 31 : 2));
+			print(paint(`(${entry.author} ${plain(entry.summary)})`, entry.is_error ? 31 : 2));
 		} else if (entry.kind === "error") {
 			print(paint(`Error${entry.author ? ` (${entry.author})` : ""}: ${entry.text}`, 31));
 		} else if (entry.kind === "host_note") {
