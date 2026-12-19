@@ -1668,6 +1668,289 @@ test("lisp, after an audit: errors are short and placed right, and nothing malfo
 	assert.strictEqual(run_utility_tool({name: "run_lisp", input: {code: "(newline)"}}, "Opus").summary, "ran a Lisp program, (newline) (1 line, 1 step): printed a blank line");
 });
 
+test("lisp, after a second audit: a table's keys stay as they were filed, whoever is handed them", () => {
+	// A key the table hands out is a copy: changing a vector in it, even one inside a list,
+	// changes nothing in the table. It used to be the table's own, which then no longer matched
+	// the place it was filed under.
+	let table = "(define h (make-hash)) (hash-set! h (vector 1) 'a) (hash-set! h (list 'in (vector 2)) 'b)";
+	let after = "(list (hash-keys h) (hash-ref h #(1) 'gone) (hash-ref h '(in #(2)) 'gone) (hash-ref h #(9) 'none) (hash-ref h '(in #(9)) 'none) (hash-count h))";
+	let intact = "((#(1) (in #(2))) a b none none 2)";
+	for (let spoil of [
+		"(for-each (lambda (k) (vector-set! (if (vector? k) k (cadr k)) 0 9)) (hash-keys h))",
+		"(for-each (lambda (e) (vector-set! (if (vector? (car e)) (car e) (cadar e)) 0 9)) (hash->list h))",
+		"(hash-for-each h (lambda (k v) (vector-set! (if (vector? k) k (cadr k)) 0 9)))",
+	]) {
+		assert.strictEqual(lisp_result(`${table} ${spoil} ${after}`), intact, spoil);
+	}
+	assert.strictEqual(lisp_result(`${table} (define seen '()) (hash-for-each h (lambda (k v) (set! seen (cons k seen)))) (reverse seen)`), "(#(1) (in #(2)))", "what's handed out is the key, as it was");
+
+	// hash-update! files a new key as it was when given: neither the function nor the default,
+	// which run before the entry is made, can change the vector in between, or put into it
+	// something that could never have been a key.
+	for (let [update, key] of [
+		["(hash-update! h v (lambda (x) (vector-set! v 0 2) 99) 0)", "#(1)"],
+		["(hash-update! h v (lambda (x) 99) (lambda () (vector-set! v 0 2) 0))", "#(1)"],
+		["(hash-update! h v (lambda (x) (vector-set! v 0 (make-hash)) 99) 0)", "#(1)"],
+		["(hash-update! h (list 'in v) (lambda (x) (vector-set! v 0 car) 99) 0)", "(in #(1))"],
+	]) {
+		assert.strictEqual(lisp_result(`(define h (make-hash)) (define v (vector 1)) ${update} (list (hash-keys h) (hash-ref h '${key} 'miss) (hash-ref h (car (hash-keys h)) 'miss) (hash-count h))`), `((${key}) 99 99 1)`, update);
+	}
+	assert.strictEqual(lisp_result("(define h (make-hash)) (define v (vector 1)) (hash-set! h v 5) (hash-update! h v (lambda (x) (hash-remove! h v) (vector-set! v 0 2) (+ x 1))) (list (hash-keys h) (hash-ref h #(1)))"), "((#(1)) 6)", "an entry the function removed comes back under its own key");
+
+	// The copying is work, and is paid for; a list with no vector in it can't change, so it's
+	// handed out as it is.
+	let big = lisp.run_lisp("(define h (make-hash)) (hash-set! h (make-vector 20000 1) 1) (define n 0) (do ((i 0 (+ i 1))) ((= i 50)) (set! n (+ n (vector-length (car (hash-keys h)))))) n");
+	assert(big.ok && big.value === "1000000" && big.steps > 50 * 20000, `${big.steps} steps to copy a key of 20,000 parts 50 times`);
+	assert.strictEqual(lisp_result("(define k (list 1 (list 2 3))) (define h (make-hash)) (hash-set! h k 1) (list (eq? (car (hash-keys h)) k) (eq? (car (hash-keys h)) (car (hash-keys h))) (eq? (cadr (car (hash-keys h))) (cadr k)))"), "(#t #t #t)");
+	assert.strictEqual(lisp_result("(define k (list 1 (vector 2))) (define h (make-hash)) (hash-set! h k 1) (list (eq? (car (hash-keys h)) k) (equal? (car (hash-keys h)) k))"), "(#f #t)");
+});
+
+test("lisp, after a second audit: whatever is built or walked at length is watched as it goes", () => {
+	// The clock and the memory are looked at every 4,096 steps, so anything long has to pay as
+	// it goes: range used to pay for a million numbers at once and then make them, and a list
+	// of them, with neither looked at again until it was done.
+	let every = 4096;
+	for (let [code, items, passes, steps] of [
+		["(range 1000000)", 1000000, 2, 1000002],										// The numbers, then the list.
+		["(length (range 1000000))", 1000000, 3, 2000004],
+		["(iota 500000 0 0.5)", 500000, 2, 500004],
+		["(define xs (range 400000)) (length (append xs xs))", 400000, 6, 1600008],
+		["(define xs (range 400000)) (length (reverse xs))", 400000, 5, 1200007],
+		["(define xs (range 400000)) (length (list-copy xs))", 400000, 5, 1200007],
+		["(define xs (range 400000)) (length (take xs 300000))", 300000, 5, 1000008],
+		["(define xs (range 400000)) (apply + xs)", 400000, 3, 800008],
+		["(length (vector->list (make-vector 100000 0)))", 100000, 2, 300007],
+	]) {
+		let r = lisp.run_lisp(code);
+		assert(r.ok && r.checks >= passes * Math.floor(items / every), `${code}: looked at the clock ${r.checks} times, for ${passes} passes over ${items} items`);
+		assert.strictEqual(r.steps, steps, `${code}: the same steps in all, paid once`);
+	}
+
+	// So a limit that's passed part-way through one built-in stops it there, not when it's done.
+	let r = lisp.run_lisp("(range 1000000)", {seconds: 0.001});
+	assert(!r.ok && /^The program ran for more than/.test(r.error) && r.steps > 0 && r.steps < 1000000, `stopped after ${r.steps} steps`);
+	r = lisp.run_lisp("(define xs (range 1000000)) (length xs)", {max_steps: 1500000});
+	assert(!r.ok && r.steps < 1500000 + 2 * every, `stopped after ${r.steps} steps`);
+	assert.strictEqual(lisp.run_lisp("(+ 1 2)").checks, 1, "and once at the end of any run");
+});
+
+test("lisp, after a second audit: a result that fits is found, however big the numbers on the way", () => {
+	// A range with a fractional step stops before its end, in either direction: the count
+	// used to come from one division, which rounding can leave one out either way.
+	assert.strictEqual(lisp_result("(list (range 0 0.07 0.01) (range 0.07 0 -0.01))"), "((0 0.01 0.02 0.03 0.04 0.05 0.06) (0.07 0.060000000000000005 0.05 0.04000000000000001 0.030000000000000006 0.020000000000000004 0.010000000000000009))");
+	for (let [start, end, step, count] of [[8.7, 15.3, 0.2, 33], [8.2, 13, 0.4, 12], [7, 8.96, 0.49, 4], [0.1, 4.66, 0.38, 12], [5.8, -0.68, -0.72, 10], [5.7, 0.74, -0.62, 9], [5.8, -2.18, -0.21, 39], [7.3, 12.97, 0.27, 22],
+		[0, 1, 0.1, 10], [0, 0.3, 0.1, 3], [1, 0, -0.25, 4], [0, 1, 0.3, 4], [0.5, 0.5, 0.1, 0], [0, 1, -0.1, 0], [1.5, 4, 1, 3], [0, 2.5, 1, 3]]) {
+		let before = (x) => step > 0 ? x < end : x > end;
+		assert(before(start + (count - 1) * step) || count === 0, "the test's own count");
+		assert(!before(start + count * step), "the test's own count");
+		assert.strictEqual(lisp_result(`(let ((r (range ${start} ${end} ${step}))) (list (length r) (every (lambda (x) (${step > 0 ? "<" : ">"} x ${end})) r)))`), `(${count} #t)`, `(range ${start} ${end} ${step})`);
+	}
+	assert.strictEqual(lisp_result("(list (range 0 10 +inf.0) (range 5 0 -inf.0) (range 3) (range 1 10 3) (range 10 1 -3) (range 9007199254740990 9007199254740992))"), "((0) (5) (0 1 2) (1 4 7) (10 7 4) (9007199254740990 9007199254740991))");
+	assert.strictEqual(lisp_result("(range 0 +inf.0)"), "error: range would make +inf.0 numbers; it can make from 0 to 1,000,000.");
+	assert.strictEqual(lisp_result("(list (range (expt 10 20) (+ (expt 10 20) 3)) (range (expt 10 20) (- (expt 10 20) 5) -2) (iota 2 (expt 10 20)) (range (expt 10 20) (+ (expt 10 20) 2) 0.5) (range 1 4 (expt 10 400)))"),
+		"((100000000000000000000 100000000000000000001 100000000000000000002) (100000000000000000000 99999999999999999998 99999999999999999996) (100000000000000000000 100000000000000000001) () (1))", "the last but one: as doubles, the start and the end are the same number");
+	assert.strictEqual(lisp_result("(range (expt 10 400))"), "error: range would make +inf.0 numbers; it can make from 0 to 1,000,000.");
+	assert.strictEqual(lisp_result("(range 9007199254740990 9007199254740993)"), "(9007199254740990 9007199254740991 9007199254740992)", "past where a double is exact");
+
+	// The sign of a power of -1 comes from the exponent itself, whichever way it points: as a
+	// double, a big odd one is even.
+	assert.strictEqual(lisp_result("(list (expt -1 -9007199254740993) (expt -1 -9007199254740992) (expt -1 9007199254740993) (expt -1 (- (expt 10 30) 1)) (expt -1 (- 1 (expt 10 30))) (expt 1 (- (expt 10 30))) (expt -1 -3) (expt -1 -4))"), "(-1 1 -1 -1 -1 1 -1 1)");
+	assert.strictEqual(lisp_result("(list (expt -2.5 9007199254740993) (expt -2.5 9007199254740992) (expt -2.5 3) (expt -0.5 9007199254740993))"), "(-inf.0 +inf.0 -15.625 0)");
+	assert.strictEqual(lisp_result("(expt 0 -1)"), "error: expt: 0 to a negative power is a division by zero.");
+	assert.strictEqual(lisp_result("(list (expt 0 0) (expt 0 5) (expt 2 -1) (expt 2 -2) (expt -2 -3) (expt 10 -2) (expt 10 -5) (expt 2 -1074) (expt 2 -1075) (expt 7 -9007199254740993) (expt (expt 10 5000) -1))"), "(1 0 0.5 0.25 -0.125 0.01 0.00001 5e-324 0 0 0)");
+
+	// 1 over a whole number too big for a double is still an ordinary number, if a small one:
+	// (expt x -1) is (/ 1 x), to the last bit, right down to the smallest double there is.
+	for (let n of [1, 5, 22, 23, 100, 300, 308, 309, 320, 323, 324, 400]) {
+		let want = String(Number(`1e-${n}`));
+		assert.strictEqual(lisp_result(`(list (expt (expt 10 ${n}) -1) (expt 10 -${n}) (/ 1 (expt 10 ${n})) (/ (expt 10 50) (expt 10 ${n + 50})))`), `(${want} ${want} ${want} ${want})`, `1e-${n}`);
+	}
+
+	// Dividing whole numbers gives the nearest double, whatever their sizes: checked against how
+	// JavaScript reads the same number written out, which is rounded correctly.
+	let seed = 20261219;
+	let random = (n) => {
+		seed = (seed * 1103515245 + 12345) % 2147483648;
+		return Math.floor(seed / 2147483648 * n);
+	};
+	let cases = [];
+	for (let i = 0; i < 400; i++) {
+		let digits = String(1 + random(9));
+		for (let length = random(40); digits.length <= length;) {
+			digits += random(10);
+		}
+		let places = i % 2 ? 290 + random(60) : random(400);			// Half of them near the bottom of a double's range, where there are fewer bits to round to.
+		cases.push([`(/ ${i % 3 ? "" : "-"}${digits} (expt 10 ${places}))`, Number(`${i % 3 ? "" : "-"}${digits}e-${places}`)]);
+	}
+	for (let i = 0; i < cases.length; i += 20) {
+		let part = cases.slice(i, i + 20);
+		let r = lisp.run_lisp(`(for-each print (list ${part.map(c => c[0]).join(" ")}))`);
+		assert(r.ok && !r.output_cut, r.error);
+		assert.deepStrictEqual(r.output.trim().split("\n").map(Number), part.map(c => c[1] + 0), part.map(c => c[0]).join(" "));
+	}
+
+	// Arithmetic between a big whole number and a double is worked out before anything is
+	// rounded, so a result within a double's range is found even when the whole number isn't.
+	assert.strictEqual(lisp_result("(list (* (expt 10 400) 1e-200) (* 1e-200 (expt 10 400)) (/ (expt 10 400) 1e200) (/ 1e200 (expt 10 400)) (/ (- (expt 10 400)) 1e200) (+ (expt 2 1024) -8.98846567431158e307) (- (expt 2 1024) 8.98846567431158e307) (- 1e308 (expt 2 1024)) (- 1e308 (expt 10 309)))"),
+		`(1e+200 1e+200 1e+200 1e-200 -1e+200 8.98846567431158e+307 8.98846567431158e+307 ${Number(BigInt(1e308) - 2n ** 1024n)} -inf.0)`);
+	assert.strictEqual(lisp_result("(list (+ (expt 10 400) 1.5) (* (expt 10 400) 0.5) (* (- (expt 10 400)) 2.5) (* (expt 10 400) +inf.0) (- (expt 10 400) +inf.0) (/ (expt 10 400) -inf.0) (/ +inf.0 (- (expt 10 400))) (* (expt 10 20) 1.5) (/ 1.5 (expt 10 20)) (+ 9007199254740993 0.5))"),
+		"(+inf.0 +inf.0 -inf.0 +inf.0 -inf.0 0 -inf.0 150000000000000000000.0 1.5e-20 9007199254740994.0)");
+
+	// That working is paid for: a step for every few digits, and some for doing it at all.
+	for (let [code, least] of [["(* (expt 10 9999) 1e-300)", 2000], ["(/ 1.5 (expt 10 9999))", 2000], ["(- (expt 10 9999) 0.5)", 2000], ["(expt (expt 10 9999) 0.0001)", 2000], ["(* (expt 10 20) 1.5)", 32], ["(expt 3 -5)", 32], ["(expt (expt 10 310) 0.5)", 32]]) {
+		let r = lisp.run_lisp(code);
+		assert(r.ok && r.steps > least && r.steps < least * 20, `${code}: ${r.steps} steps`);
+	}
+
+	// So is a power of one, and the angle two of them make.
+	assert.strictEqual(lisp_result("(list (expt (expt 10 400) 0.5) (expt (expt 10 400) 0.25) (expt (expt 10 400) -0.5) (expt (expt 2 2000) 0.5) (expt (expt 10 400) 1.5) (expt (expt 10 400) -1.5) (expt (expt 10 400) +inf.0) (expt (expt 10 400) -inf.0))"),
+		`(1e+200 1e+100 1e-200 ${2 ** 1000} +inf.0 0 +inf.0 0)`);
+	assert.strictEqual(lisp_result("(list (nan? (expt (- (expt 10 400)) 0.5)) (expt (expt 4 600) 0.5) (sqrt (expt 4 600)))").replace(/\d{50,}/, "big"), `(#t ${2 ** 600} big)`);
+	assert.strictEqual(lisp_result("(list (atan (expt 10 400) (expt 10 399)) (atan 1 1) (atan (- (expt 10 400)) (- (expt 10 400))) (atan (expt 10 400) 1) (atan 1 (expt 10 400)) (atan 0 (- (expt 10 400))) (atan (expt 10 400) +inf.0) (atan (expt 10 400) 0) (atan (expt 10 400)))"),
+		`(${Math.atan(10)} ${Math.PI / 4} ${-3 * Math.PI / 4} ${Math.PI / 2} 0 ${Math.PI} 0 ${Math.PI / 2} ${Math.PI / 2})`);
+
+	// A value written out to go into a string is all of it or an error: padding on the left
+	// used to give the end of the first 100,000 characters as if it were the end of the whole.
+	let too_long = "error: (0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 1... comes to more than 100,000 characters written out, which is the limit for a string.";
+	for (let code of ["(string-pad-left (range 30000) 5)", "(string-pad-right (range 30000) 5)", "(string (range 30000))", "(format \"~a\" (range 30000))", "(format \"~s\" (range 30000))", "(string-length (string \"n: \" (range 30000)))"]) {
+		assert.strictEqual(lisp_result(code), too_long, code);
+	}
+	assert.strictEqual(lisp_result("(list (string-pad-left (range 10) 5) (string-pad-right (range 10) 5) (string-pad-left 12345 3) (string-pad-left 42 5) (string-pad-left (range 15000) 6) (string-length (string (range 15000))))"), "(\" 8 9)\" \"(0 1 \" \"345\" \"   42\" \"14999)\" 78891)");
+
+	// A default that's a function is called if it can be called with nothing, whether it's the
+	// program's or built in; one that needs arguments is the default itself.
+	assert.strictEqual(lisp_result("(define h (make-hash)) (list (hash-ref h 'x (lambda args 3)) (hash-ref h 'x list) (hash-ref h 'x (lambda () 1)) (hash-ref h 'x +) (hash-ref h 'x (lambda (a . more) a)) (hash-ref h 'x (lambda (a) a)) (hash-ref h 'x car) (hash-ref h 'x 'plain))"),
+		"(3 () 1 0 #<function> #<function> #<function car> plain)");
+	assert.strictEqual(lisp_result("(define h (make-hash)) (hash-update! h 'a (lambda (x) (cons 1 x)) list) (hash-update! h 'a (lambda (x) (cons 2 x)) list) (hash-update! h 'b (lambda (x) (cons 1 x)) (lambda args args)) (hash-update! h 'c procedure? car) (hash->list h)"), "((a 2 1) (b 1) (c . #t))");
+});
+
+test("lisp, after a second audit: a name means one thing throughout the body it's in", () => {
+	// A vector in a quasiquote is its items: only a list is ever an unquote, however a vector's
+	// items happen to read.
+	assert.strictEqual(lisp_result("(let ((x 4)) (list `#(unquote x) `#(a unquote x) `#(quasiquote x) `#(unquote-splicing x) `#(1 ,x) `#(,@(list x x)) `(#(unquote x) ,x) `(a . ,x) `(a unquote x)))"),
+		"(#(unquote x) #(a unquote x) #(quasiquote x) #(unquote-splicing x) #(1 4) #(4 4) (#(unquote x) 4) (a . 4) (a . 4))");
+	assert.strictEqual(lisp_result("(vector-length `#(unquote x))"), "2");
+
+	// A letrec's names are its own from the start: a value can use the ones before it, a
+	// function any of them, and one read too soon is an error, not whatever has that name outside.
+	let too_soon = (name) => `error: "${name}" was used before it had its value. A name that a body defines (or a letrec binds) belongs to that body from its start, in place of anything outside with the same name, and gets its value when its define is reached. So it can be used by what comes after, and by any function once it's called, but not read before then.`;
+	assert.strictEqual(lisp_result("(define x 10) (letrec ((y x) (x 5)) y)"), too_soon("x"));
+	assert.strictEqual(lisp_result("(define b 9) (letrec* ((a b) (b 2)) a)"), too_soon("b"));
+	assert.strictEqual(lisp_result("(letrec ((a (lambda () b)) (b (a))) b)"), too_soon("b"));
+	assert.strictEqual(lisp_result("(letrec ((x x)) x)"), too_soon("x"));
+	assert.strictEqual(lisp_result("(list (letrec ((a 1) (b (+ a 1))) (list a b)) (letrec ((a (lambda () b)) (b 2)) (a)) (letrec () 5) (letrec ((ev? (lambda (n) (if (= n 0) #t (od? (- n 1))))) (od? (lambda (n) (if (= n 0) #f (ev? (- n 1)))))) (ev? 100001)))"), "((1 2) 2 5 #f)");
+	assert.strictEqual(lisp_result("(define x 10) (define inside (letrec ((y (begin (set! x 1) 2)) (x 5)) (list x y))) (list inside x)"), "((5 2) 10)", "a set! before its turn is to the letrec's own");
+	assert.strictEqual(lisp_result("(letrec ((f (lambda (n) (if (= n 0) 'done (f (- n 1)))))) (f 300000))"), "done", "and its calls are still tail calls");
+
+	// The names a body defines are the same: there from its start, so nothing in it means
+	// something outside for a while and then the body's own.
+	assert.strictEqual(lisp_result("(define x 10) (define (f) (define y x) (define x 5) y) (f)"), too_soon("x"));
+	assert.strictEqual(lisp_result("(define x 10) (let () (define y x) (define x 5) y)"), too_soon("x"));
+	assert.strictEqual(lisp_result("(define (f) (define g (lambda () h)) (g) (define h 1) h) (f)"), too_soon("h"));
+	assert.strictEqual(lisp_result("(define x 10) (define (f) (begin (define y x) (define x 5)) y) (f)"), too_soon("x"), "a begin's forms are the body's");
+	for (let [code, want] of [
+		["(define x 10) (define (f) (define y x) y) (f)", "10"],
+		["(define (f) (define (ev? n) (if (= n 0) #t (od? (- n 1)))) (define (od? n) (if (= n 0) #f (ev? (- n 1)))) (ev? 11)) (f)", "#f"],
+		["(let () (define a 1) (define (g) (+ a b)) (define b 2) (g))", "3"],
+		["(define (f x) (define x (+ x 1)) x) (f 1)", "2"],										// A parameter is already there, with its value.
+		["(define (f) (define a 1) (define a (+ a 1)) a) (f)", "2"],
+		["(define a 100) (define (f) (set! a 1) (define a 2) a) (list (f) a)", "(2 100)"],
+		["(define a 100) (define (f c) (if c (define a 1)) a) (list (f #t) (f #f))", "(1 100)"],		// Inside an if, it's made when it's reached.
+		["(define x 1) (define y x) (define x 2) (list x y)", "(2 1)"],							// As is every one at the top level.
+		["(define (f . args) (define n (length args)) (list n args)) (f 1 2 3)", "(3 (1 2 3))"],
+		["(define (f a . args) (define n (length args)) (list a n args)) (f 1 2 3)", "(1 2 (2 3))"],
+		["((lambda args (define k 1) (cons k args)) 5 6)", "(1 5 6)"],
+		["(define (f a) (define n 2) n) (f)", "error: f takes 1 argument, but was given 0."],
+		["(define (f a) (define n 2) n) (f 1 2)", "error: f takes 1 argument, but was given 2."],
+		["(define (f) (define n 2) n) (f 1)", "error: f takes 0 arguments, but was given 1."],
+		["(do ((i 0 (+ i 1)) (acc '() (cons i acc))) ((= i 3) acc) (define t (* i 2)) t)", "(2 1 0)"],
+		["(let loop ((i 0)) (define t (* i 2)) (if (< i 3) (loop (+ i 1)) t))", "6"],
+		["(define (make) (define n 0) (lambda () (set! n (+ n 1)) n)) (define a (make)) (define b (make)) (a) (a) (list (a) (b))", "(3 1)"],
+	]) {
+		assert.strictEqual(lisp_result(code), want, code);
+	}
+
+	// A define goes to the scope it's written in, whatever the form around it is made of: a
+	// cond with a => clause, and a case, keep a value in a scope of their own, which used to take
+	// the define with it.
+	for (let code of [
+		"(let () (cond (#f #f) (else (define x 5))) x)",
+		"(let () (cond (#f => identity) (else (define x 5))) x)",
+		"(let () (cond (#f => identity) (5 => (lambda (v) (define x v)))) 5)",
+		"(let () (case 1 ((1) (define x 5))) x)",
+		"(let () (case 1 ((2) 0) (else (define x 5))) x)",
+		"(let () (case 1 ((1) (cond (1 => (lambda (v) v))) (case 2 ((2) (cond (#f => car) (else (define x 5))))))) x)",
+		"(define (f) (cond (#f => car) (else (define x 5))) x) (f)",
+		"(cond (#f => car) (else (define x 5))) x",
+		"(case 1 ((1) (define x 5))) x",
+	]) {
+		assert.strictEqual(lisp_result(code), "5", code);
+	}
+	assert.strictEqual(lisp_result("(define x 1) (define (f) (case 1 ((1) (define x 5))) x) (list (f) x)"), "(5 1)", "and no further out than that");
+	assert.strictEqual(lisp_result("(define (f v) (cond ((assv v '((1 . one) (2 . two))) => cdr) (else 'none))) (define (g v) (case v ((1 2) 'low) ((3) 'three) (else 'high))) (list (f 1) (f 2) (f 3) (g 1) (g 3) (g 9))"), "(one two none low three high)");
+});
+
+test("lisp, after a second audit: an error is placed at the form that failed, and output is cut once", () => {
+	// What a set! or an assert is waiting on may be worked out anywhere; when it then fails,
+	// that's reported where it's written. Both ways across a file and the code run after it.
+	let lib = {name: "lib.scm", text: "(define (ok?)\n  (= 1 2))\n(define (check f)\n  (assert (f)))\n(define (store f)\n  (set! nowhere (f)))\n(define (check-with f)\n  (assert (f) (string \"n\" \"o\")))"};
+	let placed = (code) => {
+		let r = lisp.run_lisp(code, {file: lib});
+		return [r.error, r.source, r.line];
+	};
+	assert.deepStrictEqual(placed("\n(set! missing (ok?))"), ["Unknown name: missing.", "code", 2]);
+	assert.deepStrictEqual(placed("\n(assert (ok?))"), ["Assertion failed: (ok?)", "code", 2]);
+	assert.deepStrictEqual(placed("\n\n(assert (ok?) (string \"no\"))"), ["Assertion failed (no): (ok?)", "code", 3]);
+	assert.deepStrictEqual(placed("(assert\n  (ok?)\n  (string \"no\"))"), ["Assertion failed (no): (ok?)", "code", 1]);
+	assert.deepStrictEqual(placed("(check (lambda ()\n\n\n\n\n  (= 1 2)))"), ["Assertion failed: (f)", "file", 4]);
+	assert.deepStrictEqual(placed("(store (lambda ()\n\n\n\n\n\n\n  (= 1 2)))"), ["Unknown name: nowhere.", "file", 6]);
+	assert.deepStrictEqual(placed("(check-with (lambda ()\n\n\n\n\n\n\n\n\n  (= 1 2)))"), ["Assertion failed (no): (f)", "file", 8]);
+	assert.deepStrictEqual(placed("(define (later)\n  (set! also-missing\n    (ok?)))\n(later)"), ["Unknown name: also-missing.", "code", 2]);
+
+	// Every form the compiler writes in terms of others reports on its own line, and none on line 0.
+	for (let [code, line] of [
+		["(define (f)\n  1)\n(case (f)\n  ((1) (car '())))", 4], ["(define (f)\n  1)\n(let loop ((i (f)))\n  (loop))", 4], ["(define (f)\n  1)\n(do ((i (f) (+ i 1)))\n    ((> i 2) (car i)))", 4],
+		["(define (f)\n  #f)\n(cond ((f) 1)\n      (else => car))", 4], ["(define (f)\n  1)\n(when (f)\n  (vector-ref (vector) (f)))", 4], ["(define (f)\n  '(1))\n`(1\n  ,@(f)\n  ,(car (cdr (f))))", 5],
+		["(define (f)\n  1)\n(letrec ((a (f))\n         (b (car a)))\n  b)", 4], ["(define (f)\n  1)\n(let* ((a (f))\n       (b (car a)))\n  b)", 4],
+	]) {
+		let r = lisp.run_lisp(code);
+		assert(!r.ok && !r.bug && r.source === "code" && r.line === line, `${JSON.stringify(code)}: ${r.error} on line ${r.line}`);
+	}
+
+	// A built-in that calls a function is back on its own line when the function returns: a
+	// limit met there is the built-in's. Of five budgets in a row, three end in for-each's own
+	// steps and two in the function's.
+	let lines = [];
+	for (let budget = 2100; budget < 2105; budget++) {
+		lines.push(lisp.run_lisp("(define (f x)\n  (+ x 1))\n(for-each f (range 1000))", {max_steps: budget}).line);
+	}
+	assert.deepStrictEqual(lines.sort(), [2, 2, 3, 3, 3]);
+
+	// Once anything is left out of the output, nothing more goes in: what's kept is the start
+	// of what was printed, and is marked as cut. A character of two units at the limit used to
+	// vanish unmarked, or be skipped for the one-unit text printed after it.
+	let grin = "(integer->char 128512)";
+	let limit = lisp.LIMITS.output;
+	for (let room of [0, 1, 2, 3]) {
+		let r = lisp.run_lisp(`(display (make-string ${limit - room} #\\x)) (display ${grin}) (display "z") (newline) (print 1) (write 'w) (printf "~a" 2) (format #t "~a" 3)`);
+		let all = `${"x".repeat(limit - room)}\u{1f600}z\n1\nw23`;
+		let kept = room < 2 ? "x".repeat(limit - room) : all.slice(0, limit);
+		assert.deepStrictEqual([r.output, r.output_cut], [kept, true], `with ${room} to spare`);
+		assert(all.startsWith(r.output) && r.output.isWellFormed());
+	}
+	for (let [code, kept, cut] of [
+		[`(display (make-string ${limit} #\\x))`, limit, false], [`(display (make-string ${limit} #\\x)) (display "")`, limit, false], [`(display (make-string ${limit} #\\x)) (newline)`, limit, true],
+		[`(display (make-string ${limit - 2} #\\x)) (display ${grin})`, limit, false], [`(display (make-string ${limit - 1} #\\x)) (display ${grin})`, limit - 1, true], [`(display (make-string ${limit} #\\x)) (display ${grin})`, limit, true],
+		[`(display (make-string ${limit - 1} #\\x)) (display (list ${grin}))`, limit, true], [`(display (make-string ${limit - 1} #\\x)) (write ${grin})`, limit, true], [`(display (make-string ${limit - 1} #\\x)) (print ${grin})`, limit - 1, true],
+		[`(print (make-string ${limit - 1} #\\x))`, limit, false], [`(print (make-string ${limit} #\\x))`, limit, true], [`(display (make-string ${limit + 1} #\\x)) (display "after")`, limit, true],
+	]) {
+		let r = lisp.run_lisp(code);
+		assert.deepStrictEqual([r.output.length, r.output_cut], [kept, cut], code);
+	}
+	let tool = run_utility_tool({name: "run_lisp", input: {code: `(display (make-string ${limit} #\\x)) (display ${grin}) (display "z")`}}, "Opus");
+	assert(tool.content.includes("x".repeat(limit)) && !tool.content.includes("z") && tool.content.endsWith("(Cut off there: a run can print 4,000 characters.)"), tool.content.replace(/x{100,}/, "xxx"));
+});
+
 test("lisp: (help) names everything, and what the tool promises is there", () => {
 	let r = lisp.run_lisp("(help)");
 	assert(r.ok && r.value === null && !r.output_cut, "help fits in what a run can print");

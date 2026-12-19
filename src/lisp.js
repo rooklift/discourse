@@ -13,7 +13,8 @@
 //           in JavaScript's, so deep recursion is counted and stopped, never a crash (and a tail
 //           call needs no stack at all, so a loop written as one runs as long as it likes);
 //   time    the clock is checked every few thousand steps, in case some step is slower than
-//           it's charged for.
+//           it's charged for; and a built-in that makes or walks something long pays its steps
+//           as it goes, not in one sum, so the checks keep coming while it works.
 // Memory mostly follows from the step limit, since nothing can be built without paying steps for
 // it: a pair, a vector slot or a call costs at least a step, and a string a step per 8
 // characters. That still allows a few hundred megabytes at the worst, so the heap is watched
@@ -100,6 +101,7 @@ class Sym {
 		this.name = name;
 		this.id = id;						// Its number in this run: what stands for it in a hash key, however long its name.
 		this.special = SPECIAL.has(name);
+		this.hidden = false;				// One of the compiler's own, which no program can write: see hidden_name.
 	}
 }
 
@@ -172,7 +174,16 @@ class Env {
 
 	get(sym) {
 		let v = this.find(sym);
-		return v === undefined ? unknown_name(sym) : v;
+		return v === undefined ? unknown_name(sym, this) : v;
+	}
+
+	has(sym) {								// Whether the name is there at all: one a body defines is, before it has its value.
+		for (let e = this; e !== null; e = e.parent) {
+			if (e.names.includes(sym) || (e.more !== null && e.more.has(sym))) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	set(sym, value) {
@@ -187,7 +198,7 @@ class Env {
 				return;
 			}
 		}
-		unknown_name(sym);
+		unknown_name(sym, this);
 	}
 
 	define(sym, value) {
@@ -203,14 +214,20 @@ class Env {
 	}
 }
 
-function unknown_name(sym) {
+// env: where it was looked for. A name that's there with no value is one that a define further
+// on in the same body, or a letrec, has yet to give one: see lambda.
+
+function unknown_name(sym, env) {
+	if (env.has(sym)) {
+		fail(`"${shorten(sym.name, 80)}" was used before it had its value. A name that a body defines (or a letrec binds) belongs to that body from its start, in place of anything outside with the same name, and gets its value when its define is reached. So it can be used by what comes after, and by any function once it's called, but not read before then.`);
+	}
 	let hint = Object.hasOwn(HINTS, sym.name) ? ` (${HINTS[sym.name]})` : "";
 	fail(sym.special ? `"${sym.name}" can't be used here.` : `Unknown name: ${shorten(sym.name, 80)}${hint}.`);
 }
 
-// The run in progress: {steps, check_at, max_steps, deadline, heap_limit, stack, callbacks, line,
-// reading, out, out_len, out_cut, symbols, random_int, tail_node, tail_env, sym_*}. There's only ever one,
-// since a run never yields.
+// The run in progress: {steps, check_at, checks, max_steps, deadline, heap_limit, stack, callbacks,
+// line, reading, out, out_len, out_cut, symbols, random_int, tail_node, tail_env, sym_*}. There's
+// only ever one, since a run never yields.
 
 let S = null;
 
@@ -224,7 +241,14 @@ function tick(n) {
 	}
 }
 
+// The clock and the memory are looked at here, and nowhere else: every CHECK_EVERY steps, through
+// tick, which is why anything that makes or walks a lot at once pays as it goes, a part at a time,
+// and not in one sum before or after.
+
+const CHECK_EVERY = 4096;
+
 function check_limits() {
+	S.checks++;
 	if (S.steps > S.max_steps) {
 		fail(`The program used more than ${S.max_steps.toLocaleString("en-US")} steps, which is the limit for one run. If it wasn't looping forever, try a smaller case or a faster method.`);
 	}
@@ -234,7 +258,7 @@ function check_limits() {
 	if (v8.getHeapStatistics().used_heap_size > S.heap_limit) {
 		fail(`The program used more than about ${LIMITS.megabytes} MB of memory, which is the limit for one run. Try a smaller case, or keep less of what it builds.`);
 	}
-	S.check_at = Math.min(S.max_steps + 1, S.steps + 4096);
+	S.check_at = Math.min(S.max_steps + 1, S.steps + CHECK_EVERY);
 }
 
 // The first max characters of a text, and never half of a character that takes two.
@@ -564,22 +588,28 @@ function list_from(items, tail = NIL) {
 	let list = tail;
 	for (let i = items.length - 1; i >= 0; i--) {
 		list = new Pair(items[i], list);
+		if (i % CHECK_EVERY === 0 && i > 0) {
+			check_limits();							// The items are paid for by whoever made them; the pairs are still new memory.
+		}
 	}
 	return list;
 }
 
 // The items of a proper list, as an array.
 
-function items_of(list, who) {
+function items_of(list, who) {					// A step for each item, charged as it goes.
 	let items = [];
 	let p = list;
 	for (; p instanceof Pair; p = p.cdr) {
 		items.push(p.car);
+		if (items.length % CHECK_EVERY === 0) {
+			tick(CHECK_EVERY);
+		}
 	}
 	if (p !== NIL) {
 		wrong(who, "a list", list);
 	}
-	tick(items.length);
+	tick(items.length % CHECK_EVERY);
 	return items;
 }
 
@@ -721,7 +751,13 @@ function wrong(who, want, got) {
 	fail(`${who} needs ${want}, but was given ${brief(got)}.`);
 }
 
+// What's kept of the output is always the start of what was printed: once anything has been left
+// out, nothing more is added, however short.
+
 function emit(text) {
+	if (S.out_cut) {
+		return;
+	}
 	let room = LIMITS.output - S.out_len;
 	if (text.length > room) {
 		S.out_cut = true;
@@ -734,8 +770,14 @@ function emit(text) {
 }
 
 function emit_value(v, write) {
+	if (S.out_cut) {
+		return;
+	}
 	let s = show(v, write, LIMITS.output - S.out_len + 1);		// One more than fits, so emit knows there was more.
 	emit(s.text);
+	if (s.cut) {									// Said here too: a character of two units, cut in half, leaves nothing for emit to see.
+		S.out_cut = true;
+	}
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -815,9 +857,52 @@ function arith(op, a, b) {
 	if (is_exact(a) && is_exact(b)) {
 		return exact_op(op, a, b);
 	}
-	let x = Number(a);
-	let y = Number(b);
-	return op === "+" ? x + y : (op === "-" ? x - y : x * y);
+	return mixed(op, a, b);
+}
+
+// A finite double as two whole numbers, [n, d], with the double exactly n / d (d a power of two).
+
+const FLOAT_BITS = new DataView(new ArrayBuffer(8));
+
+function as_ratio(v) {
+	if (typeof v === "bigint") {
+		return [v, 1n];
+	}
+	FLOAT_BITS.setFloat64(0, v);
+	let bits = FLOAT_BITS.getBigUint64(0);
+	let e = Number((bits >> 52n) & 0x7ffn);
+	let m = bits & 0xfffffffffffffn;
+	if (e === 0) {
+		e = 1;										// Below the smallest ordinary double, there's no hidden leading bit.
+	} else {
+		m |= 1n << 52n;
+	}
+	m = v < 0 ? -m : m;
+	e -= 1075;
+	return e >= 0 ? [m << BigInt(e), 1n] : [m, 1n << BigInt(-e)];
+}
+
+// + - * and / where one number is a BigInt and the other a double that isn't exact, so the result
+// is a double. Worked out exactly, as a ratio of whole numbers, and only then rounded: turning the
+// BigInt into a double first would make it infinite if it's past a double's range, though the
+// result may be well within it, as with (* (expt 10 400) 1e-200).
+
+function mixed(op, a, b) {
+	if (!Number.isFinite(Number(typeof a === "bigint" ? b : a))) {		// With an infinity or a NaN, the double decides.
+		let x = typeof a === "bigint" ? (a < 0n ? -1e308 : 1e308) : a;
+		let y = typeof b === "bigint" ? (b < 0n ? -1e308 : 1e308) : b;
+		return op === "+" ? x + y : (op === "-" ? x - y : (op === "*" ? x * y : x / y));
+	}
+	tick(32 + ((hex_len(a) + hex_len(b)) >> 2));		// For the working, which is the same at any size, and then by the digits.
+	let [n1, d1] = as_ratio(a);
+	let [n2, d2] = as_ratio(b);
+	if (op === "*") {
+		return big_ratio(n1 * n2, d1 * d2);
+	}
+	if (op === "/") {
+		return big_ratio(n1 * d2, d1 * n2);
+	}
+	return big_ratio(op === "+" ? n1 * d2 + n2 * d1 : n1 * d2 - n2 * d1, d1 * d2);
 }
 
 function divide(a, b) {
@@ -836,25 +921,55 @@ function divide(a, b) {
 		tick((ha * hb) >> 12);
 		return x % y === 0n ? norm(x / y) : big_ratio(x, y);
 	}
-	return Number(a) / Number(b);
+	return mixed("/", a, b);
 }
 
-// x / y for BigInts, as the nearest double, whatever their sizes: the quotient is worked out as
-// a whole number of about 68 bits, by shifting x, and the shift is undone afterwards. The lowest
-// bit stands for anything lost, so the rounding to a double goes the right way.
+// x / y for BigInts (y not 0), as the nearest double, whatever their sizes. The quotient is worked
+// out as a whole number of 64 bits or more, by shifting, with its lowest bit standing for anything
+// lost, so that the one rounding, to a double's 53 bits, goes the right way; the shift is undone
+// afterwards, which is exact. A result too small for that many bits (below 2 ** -1022, where a
+// double's go down to 2 ** -1074 and stop) is instead worked out in whole units of 2 ** -1074,
+// and rounded here, to the nearest and to even on a tie, as a double would be.
 
 function big_ratio(x, y) {
 	let negative = (x < 0n) !== (y < 0n);
 	x = x < 0n ? -x : x;
 	y = y < 0n ? -y : y;
-	let k = (hex_len(x) - hex_len(y)) * 4 - 68;
-	let scaled = k >= 0 ? x >> BigInt(k) : x << BigInt(-k);
-	let q = scaled / y;
-	if (scaled % y !== 0n || (k > 0 && (scaled << BigInt(k)) !== x)) {
-		q |= 1n;
+	if (x === 0n) {
+		return 0;
 	}
-	let r = Number(q) * 2 ** Math.ceil(k / 2) * 2 ** Math.floor(k / 2);		// In two steps, since 2 ** k alone may be out of range.
+	let k = (hex_len(x) - hex_len(y)) * 4 - 68;
+	let top = k >= 0 ? x : x << BigInt(-k);
+	let bottom = k >= 0 ? y << BigInt(k) : y;
+	let q = top / bottom;
+	let r;
+	if (q.toString(2).length + k > -1022) {
+		if (top % bottom !== 0n) {
+			q |= 1n;
+		}
+		r = scale(Number(q), k);
+	} else {
+		top = x << 1074n;
+		q = top / y;
+		let twice = (top % y) * 2n;
+		if (twice > y || (twice === y && (q & 1n) === 1n)) {
+			q += 1n;
+		}
+		r = Number(q) * 2 ** -1074;
+	}
 	return negative ? -r : r;
+}
+
+// r * 2 ** k, when 2 ** k alone may be out of a double's range.
+
+function scale(r, k) {
+	for (; k > 1000 && Number.isFinite(r) && r !== 0; k -= 1000) {
+		r *= 2 ** 1000;
+	}
+	for (; k < -1000 && r !== 0; k += 1000) {
+		r *= 2 ** -1000;
+	}
+	return r * 2 ** Math.max(-1000, Math.min(1000, k));
 }
 
 // The natural log of any number, including a whole number too big for a double.
@@ -894,28 +1009,69 @@ function int_op(op, a, b) {
 
 function expt(a, b) {
 	need_numbers("expt", a, b);
-	if (is_exact(a) && is_exact(b) && b >= 0) {
+	if (is_exact(a) && is_exact(b)) {
 		if (b == 0 || a == 1) {
 			return 1;
 		}
+		if (a == -1) {								// From the exponent itself: as a double, a big one has lost its last bit.
+			return BigInt(b) % 2n !== 0n ? -1 : 1;
+		}
 		if (a == 0) {
+			return b > 0 ? 0 : fail("expt: 0 to a negative power is a division by zero.");
+		}
+		// How big the power is: at least `least` bits. Past the limit, it's refused before any work
+		// (or, for a negative exponent, it's 1 over something too big to be anything but 0). Anything
+		// else is worked out, at most a few percent over the limit, and norm decides.
+		let n = b < 0 ? -Number(b) : Number(b);
+		let hex = typeof a === "bigint" ? hex_len(a < 0n ? -a : a) : 0;
+		let least = (typeof a === "bigint" ? (hex - 1) * 4 : Math.log2(Math.abs(a)) * (1 - 1e-12)) * n;
+		if (b < 0 && !(least <= 1100)) {
 			return 0;
 		}
-		if (a == -1) {
-			return BigInt(b) % 2n === 0n ? 1 : -1;
-		}
-		// Refused before any work only if it's certain not to fit: its size is at least this many
-		// bits. Anything else is worked out, at most a few percent over the limit, and norm decides.
-		let hex = typeof a === "bigint" ? hex_len(a < 0n ? -a : a) : 0;
-		let least = (typeof a === "bigint" ? (hex - 1) * 4 : Math.log2(Math.abs(a)) * (1 - 1e-12)) * Number(b);
 		if (!(least <= LIMIT_BITS)) {
 			fail(`(expt ${brief(a, 30)} ${brief(b, 30)}) would have more than ${LIMITS.digits.toLocaleString("en-US")} digits, which is the limit for a whole number.`);
 		}
-		let bits = (typeof a === "bigint" ? hex * 4 : Math.log2(Math.abs(a))) * Number(b);
-		tick(Math.floor(bits * bits / 65536));
-		return norm(BigInt(a) ** BigInt(b));
+		let bits = (typeof a === "bigint" ? hex * 4 : Math.log2(Math.abs(a))) * n;
+		tick(Math.floor(bits * bits / 65536) + (b < 0 ? 32 : 0));
+		let power = BigInt(a) ** BigInt(b < 0 ? -b : b);
+		return b < 0 ? big_ratio(1n, power) : norm(power);		// 1 over the exact power: nothing is rounded but the answer.
 	}
-	return Math.pow(Number(a), Number(b));
+	if (typeof a === "bigint" && !Number.isFinite(Number(a))) {
+		return big_power(a, b);
+	}
+	let x = Number(a);
+	if (typeof b === "bigint" && x < 0) {			// Whether it's odd decides the sign, and only the exponent itself can say.
+		let r = Math.pow(-x, Number(b));
+		return b % 2n !== 0n ? -r : r;
+	}
+	return Math.pow(x, Number(b));
+}
+
+// a to the power b, for a whole number too big to be a double and a b that isn't exact: the
+// result may still be an ordinary number, as a square root is. With a as m * 2 ** k, it's
+// m ** b * 2 ** (k * b), and k * b is split, exactly, into a whole part, which only scales the
+// answer, and a fraction.
+
+function big_power(a, b) {
+	if (!Number.isFinite(b)) {
+		return Math.pow(a < 0n ? -Infinity : Infinity, b);
+	}
+	if (a < 0n) {									// The sign is lost in the size; a fractional power of a negative number isn't a number here.
+		return Number.isInteger(b) ? big_power(-a, b) : NaN;
+	}
+	let k = a.toString(2).length - 1;
+	tick(32 + (k >> 4));
+	let m = Number(a >> BigInt(Math.max(0, k - 63))) / 2 ** Math.min(k, 63);		// From 1 up to 2.
+	let [n, d] = as_ratio(b);
+	n *= BigInt(k);
+	let whole = n / d;
+	if (n < 0n && n % d !== 0n) {
+		whole -= 1n;								// Rounded down, so the fraction is from 0 up to 1.
+	}
+	if (whole > 3000n || whole < -3000n) {
+		return whole > 0n ? Infinity : 0;
+	}
+	return scale(Math.pow(m, b) * Math.pow(2, big_ratio(n - whole * d, d)), Number(whole));
 }
 
 function expt_mod(base, exponent, modulus) {
@@ -1165,10 +1321,13 @@ function key_part(k, out, depth) {
 }
 
 // A key as the table keeps it: with a copy in place of any vector, so that changing the vector
-// afterwards doesn't change the key, which would then no longer find its own entry. Only for a
-// key that hash_key has taken, so it's neither too big nor too deep.
+// afterwards doesn't change the key, which would then no longer find its own entry. It's copied
+// again whenever the table hands it out (hash-keys and the like), for the same reason. A list
+// with no vector in it can't change, so it stands as its own copy. Only for a key that hash_key
+// has taken, so it's neither too big nor too deep. A step for each part.
 
 function key_copy(k) {
+	tick(1);
 	if (Array.isArray(k)) {
 		return k.map(key_copy);
 	}
@@ -1176,11 +1335,15 @@ function key_copy(k) {
 		return k;
 	}
 	let items = [];
+	let same = true;
 	let p = k;
 	for (; p instanceof Pair; p = p.cdr) {
-		items.push(key_copy(p.car));
+		let item = key_copy(p.car);
+		same = same && item === p.car;
+		items.push(item);
 	}
-	return list_from(items, key_copy(p));
+	let tail = key_copy(p);
+	return same && tail === p ? k : list_from(items, tail);
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -1192,9 +1355,10 @@ function key_copy(k) {
 //   IF       a: test, b: then, c: else or null
 //   DEFINE   a: the name, b: the value's node
 //   SET      a: the name, b: the value's node
-//   LAMBDA   a: parameter names (the rest name last, if there is one), b: whether there's a rest
-//            name, c: the body; name, for messages; self, for a function that can call itself by
-//            a name nothing else sees (a named let, a do loop)
+//   LAMBDA   a: parameter names (the rest name last, if there is one), then the names its body
+//            defines; params: how many are parameters; b: whether there's a rest name; c: the
+//            body; name, for messages; self, for a function that can call itself by a name nothing
+//            else sees (a named let, a do loop)
 //   SEQ      a: two or more nodes; the value is the last one's
 //   AND, OR  a: two or more nodes
 //   CALL     a: the function's node, b: the arguments' nodes; src, the call as written
@@ -1207,10 +1371,11 @@ class Node {
 		this.a = a;
 		this.b = b;
 		this.c = c;
-		this.line = 0;
+		this.line = S.line;						// Of the form being compiled, which is where anything made for it belongs.
 		this.name = "";
 		this.self = null;
 		this.src = null;
+		this.params = 0;
 	}
 }
 
@@ -1229,8 +1394,16 @@ function check_name(sym, x) {
 }
 
 function constant(value) {
-	return new Node(CONST, value);
+	let n = new Node(CONST);
+	n.a = value;									// Set here, since it may be NO_VALUE, which as an argument would mean "not given".
+	return n;
 }
+
+// What a name holds before it has its value: one a body defines, or a letrec binds. It's what a
+// lookup gives for a name that isn't there at all, so reading one fails as that does, at no cost
+// to any other lookup, and unknown_name then tells the two apart.
+
+const NO_VALUE = undefined;
 
 function seq(nodes) {
 	return nodes.length === 0 ? constant(VOID) : (nodes.length === 1 ? nodes[0] : new Node(SEQ, nodes));
@@ -1240,16 +1413,38 @@ function call(fn, args) {
 	return new Node(CALL, fn, args);
 }
 
+// A function. The names its body defines are its own from the start of each call, beside its
+// parameters, with no value until their defines are reached (see NO_VALUE). So a body's names are
+// settled by how it's written, as in Scheme: one never means something outside for a while and
+// then the body's own, and reading one too soon is an error, not a look outside.
+
 function lambda(names, body, name = "", self = null) {
-	let n = new Node(LAMBDA, names, false, body);
+	let locals = defined_in(body, []).filter((sym, i, all) => !names.includes(sym) && all.indexOf(sym) === i);
+	let n = new Node(LAMBDA, locals.length > 0 ? names.concat(locals) : names, false, body);
+	n.params = names.length;
 	n.name = name;
 	n.self = self ? [self] : null;
 	return n;
 }
 
+// The names a body defines: by the forms of the body itself, and of any begin among them, which
+// are part of it. A define inside an if or the like is made when it's reached, as at the top level.
+
+function defined_in(node, out) {
+	if (node.op === DEFINE) {
+		out.push(node.a);
+	} else if (node.op === SEQ) {
+		for (let part of node.a) {
+			defined_in(part, out);
+		}
+	}
+	return out;
+}
+
 function hidden_name(name) {					// A name no program can write, for a value the compiler needs to hold on to.
 	let sym = new Sym(name);
 	sym.special = false;
+	sym.hidden = true;
 	return sym;
 }
 
@@ -1341,47 +1536,43 @@ function named(node, name) {					// A function takes the name it's first given, 
 	return node;
 }
 
-// line: where x is in the program, from the pair that holds it; a list knows its own. A name's
-// node keeps it, so a name that turns out to be unknown is reported where it's written.
+// line: where x is in the program, from the pair that holds it; a list knows its own. S.line is
+// that line while x is compiled, and every node made meanwhile takes it: the ones a form is
+// written in terms of as much as its own, so that whatever goes wrong at one of them is reported
+// where the form is written, and a name that turns out to be unknown where the name is.
 
 function compile(x, line = 0) {
+	let outer = S.line;
+	if (x instanceof Pair ? x.line !== 0 : line !== 0) {
+		S.line = x instanceof Pair ? x.line : line;
+	}
+	let n;
 	if (!(x instanceof Pair)) {
-		if (line !== 0) {
-			S.line = line;
-		}
 		if (x instanceof Sym) {
 			if (x.special) {
 				fail(`"${x.name}" can't be used here.`);
 			}
-			let n = new Node(REF, x);
-			n.line = S.line;
-			return n;
-		}
-		if (x === NIL) {
+			n = new Node(REF, x);
+		} else if (x === NIL) {
 			fail("() isn't an expression. For the empty list, write '().");
+		} else {
+			n = constant(x);						// Numbers, strings, booleans and vectors are their own values.
 		}
-		return constant(x);						// Numbers, strings, booleans and vectors are their own values.
-	}
-	let outer = S.line;
-	if (x.line !== 0) {
-		S.line = x.line;
-	}
-	let here = S.line;
-	let n;
-	if (x.car instanceof Sym && x.car.special) {
+	} else if (x.car instanceof Sym && x.car.special) {
 		n = compile_special(x.car.name, x, x.cdr);
 	} else {
 		n = call(compile(x.car, x.line), compile_each(x.cdr, x));
 		n.src = x;
-	}
-	if (n.line === 0) {
-		n.line = here;
 	}
 	S.line = outer;
 	return n;
 }
 
 // p: what follows the form's name.
+//
+// A cond with a => clause, and a case, each hold a value in a function of their own, under a
+// hidden name. A define inside one skips that scope for the one the form is written in (see exec),
+// so what a define does never depends on how the form around it happens to be compiled.
 
 function compile_special(name, x, p) {
 
@@ -1468,15 +1659,21 @@ function compile_special(name, x, p) {
 			return names.length > 0 ? n : call(lambda([], n), []);
 		}
 
+		// Every name is there from the start, with no value, and is then given its value, in order,
+		// just as if the body began by defining each. So a value can use the names before it, a
+		// function among them can call any of the others (by the time it's called they all have
+		// theirs), and reading one that comes later is an error, not a look at whatever has that name
+		// outside. letrec and letrec* are the same here: Scheme lets a letrec be this generous.
+
 		case "letrec":
-		case "letrec*": {								// A body that defines each name in turn.
+		case "letrec*": {
 			if (!(p instanceof Pair)) {
 				malformed(x);
 			}
 			let {names, inits} = compile_bindings(p.car, x);
-			let body = names.map((sym, i) => new Node(DEFINE, sym, inits[i]));
+			let body = names.map((sym, i) => new Node(SET, sym, inits[i]));
 			body.push(compile_body(p.cdr, x));
-			return call(lambda([], seq(body)), []);
+			return call(lambda(names, seq(body)), names.map(() => constant(NO_VALUE)));
 		}
 
 		case "cond": {									// Built from the last clause back, so a long cond is a chain of ifs.
@@ -1596,8 +1793,8 @@ function compile_special(name, x, p) {
 // them, which stay as they are.
 
 function compile_quasi(x, level) {
-	if (Array.isArray(x)) {							// As a list, then made a vector again: now, if nothing in it needs working out.
-		let n = compile_quasi(list_from(x), level);
+	if (Array.isArray(x)) {							// Its items, as a list, then made a vector again: now, if nothing in it needs working out.
+		let n = quasi_items(x, constant(NIL), level);
 		return n.op === CONST ? constant(TO_VECTOR.fn([n.a])) : call(constant(TO_VECTOR), [n]);
 	}
 	if (!(x instanceof Pair)) {
@@ -1626,6 +1823,13 @@ function compile_quasi(x, level) {
 		}
 		items.push(p.car);
 	}
+	return quasi_items(items, n, level);
+}
+
+// The items of a list or a vector, in front of a tail. Only a list can be an unquote, being
+// written (unquote x): in a vector, #(unquote x), those are two items like any others.
+
+function quasi_items(items, n, level) {
 	for (let i = items.length - 1; i >= 0; i--) {
 		let item = items[i];
 		if (level === 1 && item instanceof Pair && item.car === S.sym_splice) {
@@ -1682,7 +1886,7 @@ function close(node, env) {
 
 function bind(f, args) {
 	let node = f.node;
-	let n = node.b ? node.a.length - 1 : node.a.length;
+	let n = node.b ? node.params - 1 : node.params;
 	if (args.length < n || (args.length > n && !node.b)) {
 		fail(`${node.name || "The function"} takes ${node.b ? "at least " : ""}${n} argument${n === 1 ? "" : "s"}, but was given ${args.length}.`);
 	}
@@ -1690,6 +1894,9 @@ function bind(f, args) {
 		let rest = list_from(args.slice(n));
 		args.length = n;
 		args.push(rest);
+	}
+	for (let i = node.params; i < node.a.length; i++) {
+		args.push(NO_VALUE);						// The names the body defines.
 	}
 	return new Env(node.a, args, f.env);
 }
@@ -1744,10 +1951,8 @@ function next_operand(f) {
 function lookup(env, ref) {
 	let v = env.find(ref.a);
 	if (v === undefined) {
-		if (ref.line !== 0) {
-			S.line = ref.line;
-		}
-		unknown_name(ref.a);
+		S.line = ref.line;
+		unknown_name(ref.a, env);
 	}
 	return v;
 }
@@ -1787,7 +1992,9 @@ function apply_fn(f, args) {
 	if (++S.callbacks > LIMITS.callbacks) {
 		fail(`Built-in functions that call your functions (map, for-each, sort and the like) were nested more than ${LIMITS.callbacks} deep, which is the limit. Recursion through your own functions can go much deeper.`);
 	}
+	let line = S.line;
 	let value = f instanceof Prim ? call_prim(f, args) : exec(f.node.c, bind(f, args));
+	S.line = line;									// Back in the built-in, and so on its call's line, for anything it finds wrong from here.
 	S.callbacks--;
 	return value;
 }
@@ -1807,9 +2014,7 @@ function exec(node, env) {
 
 		down: for (;;) {
 			tick(1);
-			if (node.line !== 0) {
-				S.line = node.line;
-			}
+			S.line = node.line;
 			switch (node.op) {
 				case CONST:
 					value = node.a;
@@ -1876,13 +2081,19 @@ function exec(node, env) {
 					}
 					value = VOID;
 					continue up;
-				case DEFINE:
+				case DEFINE: {
 					stack.pop();
-					f.env.define(f.node.a, value);
+					let scope = f.env;
+					while (scope.names.length === 1 && scope.names[0].hidden) {
+						scope = scope.parent;				// Past any scope the compiler made for itself: see compile_special.
+					}
+					scope.define(f.node.a, value);
 					value = VOID;
 					continue up;
+				}
 				case SET:
 					stack.pop();
+					S.line = f.node.line;				// Back at the set!, from wherever its value was worked out.
 					f.env.set(f.node.a, value);
 					value = VOID;
 					continue up;
@@ -2031,8 +2242,18 @@ function new_vector_size(who, n) {
 	return n;
 }
 
-function display_text(v) {
-	return typeof v === "string" ? v : show(v, false, LIMITS.string + 1).text;
+// A value as display shows it (or as write does), to go into a string. If that's longer than a
+// string can be, it's an error, and never the first part passed off as the whole.
+
+function display_text(v, write = false) {
+	if (typeof v === "string" && !write) {
+		return v;
+	}
+	let s = show(v, write, LIMITS.string);
+	if (s.cut) {
+		fail(`${brief(v, 40)} comes to more than ${LIMITS.string.toLocaleString("en-US")} characters written out, which is the limit for a string.`);
+	}
+	return s.text;
 }
 
 // Numbers.
@@ -2155,7 +2376,26 @@ math_fn("cos", Math.cos);
 math_fn("tan", Math.tan);
 math_fn("asin", Math.asin);
 math_fn("acos", Math.acos);
-math_fn("atan", (y, x) => x === undefined ? Math.atan(y) : Math.atan2(y, x), 1, 2);
+def("atan", 1, 2, (a) => {
+	for (let v of a) {
+		if (!is_number(v)) {
+			wrong("atan", "a number", v);
+		}
+	}
+	if (a.length === 1) {
+		return Math.atan(Number(a[0]));
+	}
+	let [y, x] = a;
+	if (typeof y !== "bigint" && typeof x !== "bigint") {
+		return Math.atan2(y, x);
+	}
+	if (x != 0 && (typeof y === "bigint" || Number.isFinite(y)) && (typeof x === "bigint" || Number.isFinite(x))) {
+		let angle = Math.atan(Number(divide(y, x)));		// From their ratio, which is an ordinary number even when they aren't.
+		return x > 0 ? angle : angle + (y < 0 ? -Math.PI : Math.PI);
+	}
+	let finite = (v) => typeof v === "bigint" ? (v < 0n ? -1e308 : 1e308) : v;		// Beside a zero, an infinity or a NaN, only its sign matters.
+	return Math.atan2(finite(y), finite(x));
+});
 math_fn("exact->inexact inexact", (x) => x);
 
 def("exact inexact->exact", 1, 1, (a) => {
@@ -2316,8 +2556,11 @@ def("take", 2, 2, (a) => {
 			fail(`take was asked for ${n} items, but the list has only ${i}.`);
 		}
 		items.push(p.car);
+		if (items.length % CHECK_EVERY === 0) {
+			tick(CHECK_EVERY);
+		}
 	}
-	tick(n);
+	tick(n % CHECK_EVERY);
 	return list_from(items);
 });
 
@@ -2512,42 +2755,69 @@ def("list-index", 2, 2, (a) => {
 
 // (range n) is 0 to n-1; (range a b) is a to b-1; (range a b step) goes by step. With whole
 // numbers the count and every term are worked out exactly, however near they come to the edge of
-// what a double holds.
+// what a double holds. Otherwise each term is start + i * step, as a double.
 
 function number_run(who, start, count, step) {
 	if (!Number.isInteger(count) || count < 0 || count > LIMITS.vector * 10) {
 		fail(`${who} would make ${brief(count)} numbers; it can make from 0 to ${(LIMITS.vector * 10).toLocaleString("en-US")}.`);
 	}
-	tick(count);
-	let exact = Number.isSafeInteger(start) && Number.isSafeInteger(step);
+	let exact = is_exact(start) && is_exact(step);
+	let from = Number(start);
+	let by = Number(step);
 	let out = [];
 	for (let i = 0; i < count; i++) {
-		out.push(exact ? arith("+", start, arith("*", i, step)) : start + i * step);
+		out.push(exact ? arith("+", start, arith("*", i, step)) : run_term(from, i, by));
+		if (out.length % CHECK_EVERY === 0) {
+			tick(CHECK_EVERY);						// A step for each, charged as it goes.
+		}
 	}
+	tick(count % CHECK_EVERY);
 	return list_from(out);
 }
 
+function run_term(start, i, step) {
+	return i === 0 ? start : start + i * step;		// The first is the start itself, whatever the step: 0 times an infinite one isn't a number.
+}
+
+// How many terms a range has: those before the end, which isn't one of them.
+
 function range_count(start, end, step) {
-	if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || !Number.isSafeInteger(step)) {
-		return Math.max(0, Math.ceil((end - start) / step));
+	if (is_exact(start) && is_exact(end) && is_exact(step)) {
+		let distance = BigInt(end) - BigInt(start);
+		let by = BigInt(step);
+		if (distance === 0n || (distance > 0n) !== (by > 0n)) {
+			return 0;
+		}
+		return Number(distance / by + (distance % by === 0n ? 0n : 1n));
 	}
-	let distance = BigInt(end) - BigInt(start);
-	let by = BigInt(step);
-	if (distance === 0n || (distance > 0n) !== (by > 0n)) {
-		return 0;
+	// With doubles, the division only says about how many: rounding can leave it one out either
+	// way, and (range 0 0.07 0.01) would then include 0.07. So the terms themselves are asked.
+	start = Number(start);
+	end = Number(end);
+	step = Number(step);
+	let n = Math.max(0, Math.ceil((end - start) / step));
+	if (!(n <= LIMITS.vector * 10)) {
+		return n;									// Too many, or not a number: number_run says so.
 	}
-	return Number(distance / by + (distance % by === 0n ? 0n : 1n));
+	let before = (i) => step > 0 ? run_term(start, i, step) < end : run_term(start, i, step) > end;
+	while (n > 0 && !before(n - 1)) {
+		n--;
+	}
+	while (n <= LIMITS.vector * 10 && before(n)) {
+		n++;
+	}
+	return n;
 }
 
 def("range", 1, 3, (a) => {
 	for (let x of a) {
-		if (typeof x !== "number") {
+		if (!is_number(x)) {
 			wrong("range", "numbers", x);
 		}
 	}
 	let [start, end] = a.length === 1 ? [0, a[0]] : [a[0], a[1]];
 	let step = a.length === 3 ? a[2] : 1;
-	if (step === 0) {
+	if (step == 0) {
 		fail("range needs a step other than 0.");
 	}
 	return number_run("range", start, range_count(start, end, step), step);
@@ -2555,7 +2825,7 @@ def("range", 1, 3, (a) => {
 
 def("iota", 1, 3, (a) => {
 	for (let x of a) {
-		if (typeof x !== "number") {
+		if (!is_number(x)) {
 			wrong("iota", "numbers", x);
 		}
 	}
@@ -2826,13 +3096,17 @@ def("hash-set! hash-table-set!", 3, 3, (a) => {
 	return VOID;
 });
 
-// With no entry: the default, or what the default gives if it's a function of no arguments.
+// With no entry: the default, or what the default gives if it's a function that can be called
+// with no arguments, whether one of the program's or a built-in, like list. A function that needs
+// arguments is the default itself, as a table of functions would want.
 
 function hash_default(who, a, at) {
 	if (a.length <= at) {
 		fail(`${who}: there's no entry for ${brief(a[1])}. Give a default as a last argument to get that back instead.`);
 	}
-	return a[at] instanceof Lambda && a[at].node.a.length === 0 ? apply_fn(a[at], []) : a[at];
+	let d = a[at];
+	let callable = d instanceof Lambda ? d.node.params === (d.node.b ? 1 : 0) : d instanceof Prim && d.min === 0;
+	return callable ? apply_fn(d, []) : d;
 }
 
 def("hash-ref hash-table-ref hash-table-ref/default", 2, 3, (a) => {
@@ -2844,8 +3118,9 @@ def("hash-update! hash-table-update! hash-table-update!/default", 3, 4, (a) => {
 	let f = need_fn("hash-update!", a[2]);
 	let key = hash_key(a[1]);
 	let entry = h.map.get(key);
+	let kept = entry ? entry[0] : key_copy(a[1]);		// Now, as hash_key saw it: the functions about to be called could change it.
 	let value = apply_fn(f, [entry ? entry[1] : hash_default("hash-update!", a, 3)]);
-	h.map.set(key, [entry ? entry[0] : key_copy(a[1]), value]);
+	h.map.set(key, [kept, value]);
 	return VOID;
 });
 def("hash-has-key? hash-table-exists? hash-table-contains?", 2, 2, (a) => need_hash("hash-has-key?", a[0]).map.has(hash_key(a[1])));
@@ -2865,13 +3140,16 @@ function hash_entries(who, h) {
 	return entries;
 }
 
-def("hash-keys hash-table-keys", 1, 1, (a) => list_from(hash_entries("hash-keys", a[0]).map(e => e[0])));
+// A key is handed out as a copy, like the one kept: a vector in it is the program's to change,
+// and the table's own must stay as it was filed.
+
+def("hash-keys hash-table-keys", 1, 1, (a) => list_from(hash_entries("hash-keys", a[0]).map(e => key_copy(e[0]))));
 def("hash-values hash-table-values", 1, 1, (a) => list_from(hash_entries("hash-values", a[0]).map(e => e[1])));
-def("hash->list hash-table->alist", 1, 1, (a) => list_from(hash_entries("hash->list", a[0]).map(e => new Pair(e[0], e[1]))));
+def("hash->list hash-table->alist", 1, 1, (a) => list_from(hash_entries("hash->list", a[0]).map(e => new Pair(key_copy(e[0]), e[1]))));
 def("hash-for-each hash-table-walk", 2, 2, (a) => {
 	let f = need_fn("hash-for-each", a[1]);
 	for (let [key, value] of hash_entries("hash-for-each", a[0])) {
-		apply_fn(f, [key, value]);
+		apply_fn(f, [key_copy(key), value]);
 	}
 	return VOID;
 });
@@ -2921,7 +3199,7 @@ function format(who, a) {
 				if (next >= a.length) {
 					fail(`${who}: "${template.slice(0, 60)}" asks for more values than it was given.`);
 				}
-				piece = show(a[next++], d === "s", LIMITS.string + 1).text;
+				piece = display_text(a[next++], d === "s");
 			} else if (d === "%" || d === "n") {
 				piece = "\n";
 			} else if (d === "~") {
@@ -2980,8 +3258,8 @@ function count_lines(code) {
 }
 
 // Runs a program. Never throws: returns
-//   {ok: true, output, output_cut, value, value_cut, steps}		value is null if the last expression gave none
-//   {ok: false, error, line, source, output, output_cut, steps, bug}
+//   {ok: true, output, output_cut, value, value_cut, steps, checks}		value is null if the last expression gave none
+//   {ok: false, error, line, source, output, output_cut, steps, checks, bug}
 // line is 0 if unknown, and source says which text it's a line of: "file" or "code". bug means
 // the fault was the interpreter's own.
 //
@@ -3020,7 +3298,8 @@ function run_lisp(code, opts = {}) {
 	let run = {
 		steps: 0,
 		max_steps: max_steps,
-		check_at: Math.min(max_steps + 1, 4096),
+		check_at: Math.min(max_steps + 1, CHECK_EVERY),
+		checks: 0,								// How many times the clock and the memory have been looked at, for tests.
 		deadline: Date.now() + (opts.seconds || LIMITS.seconds) * 1000,
 		heap_limit: v8.getHeapStatistics().used_heap_size + LIMITS.megabytes * 1024 * 1024,
 		stack: [],
@@ -3073,7 +3352,7 @@ function run_lisp(code, opts = {}) {
 		}
 		let shown = value === VOID ? null : show(value, true, LIMITS.value);
 		check_limits();							// Once more, for whatever the last steps and showing the value added.
-		return {ok: true, output: sound(run.out.join("")), output_cut: run.out_cut, value: shown ? sound(shown.text) : null, value_cut: shown ? shown.cut : false, steps: run.steps};
+		return {ok: true, output: sound(run.out.join("")), output_cut: run.out_cut, value: shown ? sound(shown.text) : null, value_cut: shown ? shown.cut : false, steps: run.steps, checks: run.checks};
 
 	} catch (error) {
 		let message;
@@ -3094,7 +3373,7 @@ function run_lisp(code, opts = {}) {
 			message = `${clip(message, LIMITS.error)}... (the message is cut off there)`;
 		}
 		return {ok: false, error: sound(message), line: file && in_code && run.line > 0 ? run.line - CODE_LINES : run.line, source,
-			output: sound(run.out.join("")), output_cut: run.out_cut, steps: run.steps, bug};
+			output: sound(run.out.join("")), output_cut: run.out_cut, steps: run.steps, checks: run.checks, bug};
 	} finally {
 		S = outer;
 	}
