@@ -1748,14 +1748,34 @@ test("lisp, after a second audit: a result that fits is found, however big the n
 	assert.strictEqual(lisp_result("(list (range 0 10 +inf.0) (range 5 0 -inf.0) (range 3) (range 1 10 3) (range 10 1 -3) (range 9007199254740990 9007199254740992))"), "((0) (5) (0 1 2) (1 4 7) (10 7 4) (9007199254740990 9007199254740991))");
 	assert.strictEqual(lisp_result("(range 0 +inf.0)"), "error: range would make +inf.0 numbers; it can make from 0 to 1,000,000.");
 	assert.strictEqual(lisp_result("(list (range (expt 10 20) (+ (expt 10 20) 3)) (range (expt 10 20) (- (expt 10 20) 5) -2) (iota 2 (expt 10 20)) (range (expt 10 20) (+ (expt 10 20) 2) 0.5) (range 1 4 (expt 10 400)))"),
-		"((100000000000000000000 100000000000000000001 100000000000000000002) (100000000000000000000 99999999999999999998 99999999999999999996) (100000000000000000000 100000000000000000001) () (1))", "the last but one: as doubles, the start and the end are the same number");
+		"((100000000000000000000 100000000000000000001 100000000000000000002) (100000000000000000000 99999999999999999998 99999999999999999996) (100000000000000000000 100000000000000000001) (100000000000000000000 100000000000000000000.0 100000000000000000001 100000000000000000000.0) (1))", "the last but one: each term is (+ start (* i step)), exact where that is and otherwise the nearest double");
 	assert.strictEqual(lisp_result("(range (expt 10 400))"), "error: range would make +inf.0 numbers; it can make from 0 to 1,000,000.");
 	assert.strictEqual(lisp_result("(range 9007199254740990 9007199254740993)"), "(9007199254740990 9007199254740991 9007199254740992)", "past where a double is exact");
+
+	// The count is taken from the terms that are made: exact ones are compared exactly with the
+	// end, whatever kind of number the end is, and never counted as the doubles nearest them.
+	for (let [code, want] of [
+		["(range 0 1e16 3333333333333333)", "(0 3333333333333333 6666666666666666 9999999999999999)"],
+		["(range 4 9007199254740996.0 9007199254740991)", "(4 9007199254740995)"],
+		["(range 9007199254740993 9007199254740994.0)", "(9007199254740993)"],
+		["(range 9007199254740995 9007199254740996.0)", "(9007199254740995)"],
+		["(let ((r (range 2735755250720909 13500616226365374.0 2152972195128893))) (list (length r) (last r) (< (last r) 13500616226365374.0)))", "(5 11347644031236481 #t)"],
+		["(length (range (expt 10 400) 0.5 (- (expt 10 399))))", "10"],
+		["(range 0 2.5)", "(0 1 2)"],
+		["(range 3 0.5 -1)", "(3 2 1)"],
+		["(iota 2 9007199254740993 0.5)", "(9007199254740993 9007199254740994.0)"],
+		["(range 1e12)", "error: range would make 1000000000000 numbers; it can make from 0 to 1,000,000."],
+	]) {
+		assert.strictEqual(lisp_result(code), want, code);
+	}
 
 	// The sign of a power of -1 comes from the exponent itself, whichever way it points: as a
 	// double, a big odd one is even.
 	assert.strictEqual(lisp_result("(list (expt -1 -9007199254740993) (expt -1 -9007199254740992) (expt -1 9007199254740993) (expt -1 (- (expt 10 30) 1)) (expt -1 (- 1 (expt 10 30))) (expt 1 (- (expt 10 30))) (expt -1 -3) (expt -1 -4))"), "(-1 1 -1 -1 -1 1 -1 1)");
 	assert.strictEqual(lisp_result("(list (expt -2.5 9007199254740993) (expt -2.5 9007199254740992) (expt -2.5 3) (expt -0.5 9007199254740993))"), "(-inf.0 +inf.0 -15.625 0)");
+	assert.strictEqual(lisp_result("(list (even? 0) (odd? 0) (even? -3) (odd? -3) (even? 1e300) (odd? (expt 10 30)) (odd? (+ 1 (expt 10 30))) (odd? (- -1 (expt 10 30))) (even? (- (expt 10 30))) (odd? 9007199254740993) (even? -9007199254740993))"), "(#t #f #f #t #t #f #t #t #t #t #f)");
+	let parity = lisp.run_lisp("(define big (- -1 (expt 10 9999))) (do ((i 0 (+ i 1)) (n 0 (+ n (if (odd? big) 1 0)))) ((= i 200000) n))");
+	assert(parity.ok && parity.value === "200000", "asked of the last bit alone, so a big number costs no more than a small one");
 	assert.strictEqual(lisp_result("(expt 0 -1)"), "error: expt: 0 to a negative power is a division by zero.");
 	assert.strictEqual(lisp_result("(list (expt 0 0) (expt 0 5) (expt 2 -1) (expt 2 -2) (expt -2 -3) (expt 10 -2) (expt 10 -5) (expt 2 -1074) (expt 2 -1075) (expt 7 -9007199254740993) (expt (expt 10 5000) -1))"), "(1 0 0.5 0.25 -0.125 0.01 0.00001 5e-324 0 0 0)");
 
@@ -1797,7 +1817,8 @@ test("lisp, after a second audit: a result that fits is found, however big the n
 		"(+inf.0 +inf.0 -inf.0 +inf.0 -inf.0 0 -inf.0 150000000000000000000.0 1.5e-20 9007199254740994.0)");
 
 	// That working is paid for: a step for every few digits, and some for doing it at all.
-	for (let [code, least] of [["(* (expt 10 9999) 1e-300)", 2000], ["(/ 1.5 (expt 10 9999))", 2000], ["(- (expt 10 9999) 0.5)", 2000], ["(expt (expt 10 9999) 0.0001)", 2000], ["(* (expt 10 20) 1.5)", 32], ["(expt 3 -5)", 32], ["(expt (expt 10 310) 0.5)", 32]]) {
+	for (let [code, least] of [["(* (expt 10 9999) 1e-300)", 2000], ["(/ 1.5 (expt 10 9999))", 2000], ["(- (expt 10 9999) 0.5)", 2000], ["(expt (expt 10 9999) 0.0001)", 2000], ["(* (expt 10 20) 1.5)", 32], ["(expt 3 -5)", 32], ["(expt (expt 10 310) 0.5)", 32],
+		["(expt (expt 10 9999) -1)", 1000], ["(expt -2.5 (expt 10 9999))", 1000], ["(/ (expt 10 9999) 3)", 1000], ["(range (expt 10 9999) (+ (expt 10 9999) 2))", 4000]]) {
 		let r = lisp.run_lisp(code);
 		assert(r.ok && r.steps > least && r.steps < least * 20, `${code}: ${r.steps} steps`);
 	}
@@ -1806,6 +1827,17 @@ test("lisp, after a second audit: a result that fits is found, however big the n
 	assert.strictEqual(lisp_result("(list (expt (expt 10 400) 0.5) (expt (expt 10 400) 0.25) (expt (expt 10 400) -0.5) (expt (expt 2 2000) 0.5) (expt (expt 10 400) 1.5) (expt (expt 10 400) -1.5) (expt (expt 10 400) +inf.0) (expt (expt 10 400) -inf.0))"),
 		`(1e+200 1e+100 1e-200 ${2 ** 1000} +inf.0 0 +inf.0 0)`);
 	assert.strictEqual(lisp_result("(list (nan? (expt (- (expt 10 400)) 0.5)) (expt (expt 4 600) 0.5) (sqrt (expt 4 600)))").replace(/\d{50,}/, "big"), `(#t ${2 ** 600} big)`);
+
+	// A root of a whole number that's a perfect power comes out as the root itself, to the bit:
+	// a half, a quarter and the like are taken as roots of whole numbers, not as powers of a
+	// double near the number. sqrt of one that isn't a square is the nearest double too.
+	for (let [base, power, exponent, root] of [[10, 600, 0.5, 10n ** 300n], [7, 400, 0.25, 7n ** 100n], [3, 1280, 0.125, 3n ** 160n], [10, 400, 0.75, 10n ** 300n], [99, 640, 0.015625, 99n ** 10n], [12, 320, 0.9375, 12n ** 300n], [10, 9984, 0.03125, 10n ** 312n]]) {
+		assert.strictEqual(lisp_result(`(expt (expt ${base} ${power}) ${exponent})`), lisp_result(`(exact->inexact ${root})`), `(expt (expt ${base} ${power}) ${exponent})`);
+		assert.strictEqual(lisp_result(`(expt (expt ${base} ${power}) -${exponent})`), lisp_result(`(/ 1 ${root})`), `(expt (expt ${base} ${power}) -${exponent})`);
+	}
+	assert.strictEqual(lisp_result("(list (expt (- (expt 2 1024) 1) 0.5) (sqrt (- (expt 2 1024) 1)) (sqrt (+ (expt 10 600) 1)) (sqrt (expt 10 601)) (sqrt (expt 10 31)) (sqrt (expt 10 9999)) (expt (expt 10 9999) -0.03125))"),
+		`(${2 ** 512} ${2 ** 512} 1e+300 ${Math.sqrt(10) * 1e300} ${Math.sqrt(1e31)} +inf.0 ${Number("3.3982083289425593e-313")})`);
+	assert.strictEqual(lisp_result("(list (atan -0.0 (- (expt 10 30))) (atan -0.0 -1e30) (atan -0.0 (- (expt 10 400))) (atan 0 (- (expt 10 400))) (atan 1 (expt 10 20)) (atan (expt 10 20) 1e20))"), `(${-Math.PI} ${-Math.PI} ${-Math.PI} ${Math.PI} 1e-20 ${Math.PI / 4})`);
 	assert.strictEqual(lisp_result("(list (atan (expt 10 400) (expt 10 399)) (atan 1 1) (atan (- (expt 10 400)) (- (expt 10 400))) (atan (expt 10 400) 1) (atan 1 (expt 10 400)) (atan 0 (- (expt 10 400))) (atan (expt 10 400) +inf.0) (atan (expt 10 400) 0) (atan (expt 10 400)))"),
 		`(${Math.atan(10)} ${Math.PI / 4} ${-3 * Math.PI / 4} ${Math.PI / 2} 0 ${Math.PI} 0 ${Math.PI / 2} ${Math.PI / 2})`);
 
@@ -1822,6 +1854,8 @@ test("lisp, after a second audit: a result that fits is found, however big the n
 	assert.strictEqual(lisp_result("(define h (make-hash)) (list (hash-ref h 'x (lambda args 3)) (hash-ref h 'x list) (hash-ref h 'x (lambda () 1)) (hash-ref h 'x +) (hash-ref h 'x (lambda (a . more) a)) (hash-ref h 'x (lambda (a) a)) (hash-ref h 'x car) (hash-ref h 'x 'plain))"),
 		"(3 () 1 0 #<function> #<function> #<function car> plain)");
 	assert.strictEqual(lisp_result("(define h (make-hash)) (hash-update! h 'a (lambda (x) (cons 1 x)) list) (hash-update! h 'a (lambda (x) (cons 2 x)) list) (hash-update! h 'b (lambda (x) (cons 1 x)) (lambda args args)) (hash-update! h 'c procedure? car) (hash->list h)"), "((a 2 1) (b 1) (c . #t))");
+	assert.strictEqual(lisp_result("(define h (make-hash)) (hash-table-update!/default h 'sum (lambda (f) (f 2 3)) +) (list ((hash-table-ref/default h 'sub +) 1 2) (procedure? (hash-table-ref/default h 'x (lambda () 1))) (hash-table-ref h 'x (lambda () 1)) (hash-table-ref/default h 'x 7) (hash-ref h 'sum))"), "(3 #t 1 7 5)",
+		"under the /default names the default is the value itself, so a function can be one");
 });
 
 test("lisp, after a second audit: a name means one thing throughout the body it's in", () => {
@@ -1887,6 +1921,18 @@ test("lisp, after a second audit: a name means one thing throughout the body it'
 		assert.strictEqual(lisp_result(code), "5", code);
 	}
 	assert.strictEqual(lisp_result("(define x 1) (define (f) (case 1 ((1) (define x 5))) x) (list (f) x)"), "(5 1)", "and no further out than that");
+
+	// Nor does it matter that a form comes down to nothing but its one define, as a case or a
+	// cond with only an else does, or an and of one thing: the body's names are those it's
+	// written to define, so a define inside any of these is made when it's reached.
+	for (let inner of ["(case 1 (else (define y 5)))", "(case 1 ((1) (define y 5)))", "(cond (else (define y 5)))", "(cond (#f 1) (else (define y 5)))", "(cond (#f => car) (else (define y 5)))", "(and (define y 5))", "(or (define y 5))", "(when #t (define y 5))", "(if #t (define y 5))"]) {
+		assert.strictEqual(lisp_result(`${inner} y`), "5", inner);
+		let r = lisp.run_lisp(`(define y 10) (define (f) (display y) ${inner} y) (list (f) y)`);
+		assert.deepStrictEqual([r.output, r.value], ["10", "(5 10)"], `in a function: ${inner}`);
+	}
+	assert.strictEqual(lisp_result("(define (f x) (case x (else (define (sq n) (* n n)))) (sq x)) (f 3)"), "9");
+	assert.strictEqual(lisp_result("(list (let* ((x 1) (y 2)) (define x (+ x 1)) (list x y)) (let* ((x 1)) (define z (+ x 1)) (define x 9) z) (let ((x 1) (y 2)) (define x (+ x 1)) (list x y)))"), "((2 2) 2 (2 2))", "a name a let* binds is already there, whichever of its lets has it");
+	assert.strictEqual(lisp_result("(let* () (define a b) (define b 1) a)"), too_soon("b"));
 	assert.strictEqual(lisp_result("(define (f v) (cond ((assv v '((1 . one) (2 . two))) => cdr) (else 'none))) (define (g v) (case v ((1 2) 'low) ((3) 'three) (else 'high))) (list (f 1) (f 2) (f 3) (g 1) (g 3) (g 9))"), "(one two none low three high)");
 });
 

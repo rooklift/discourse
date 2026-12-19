@@ -796,6 +796,10 @@ function is_integer(x) {
 	return typeof x === "bigint" || Number.isInteger(x);
 }
 
+function is_odd(x) {							// By the last bit alone, so a big number costs no more to ask than a small one.
+	return typeof x === "bigint" ? BigInt.asUintN(1, x) === 1n : x % 2 !== 0;
+}
+
 function hex_len(x) {
 	return typeof x === "bigint" ? x.toString(16).length : 14;
 }
@@ -868,6 +872,9 @@ function as_ratio(v) {
 	if (typeof v === "bigint") {
 		return [v, 1n];
 	}
+	if (Number.isSafeInteger(v)) {
+		return [BigInt(v), 1n];
+	}
 	FLOAT_BITS.setFloat64(0, v);
 	let bits = FLOAT_BITS.getBigUint64(0);
 	let e = Number((bits >> 52n) & 0x7ffn);
@@ -918,7 +925,7 @@ function divide(a, b) {
 		let y = BigInt(b);
 		let ha = hex_len(a);
 		let hb = hex_len(b);
-		tick((ha * hb) >> 12);
+		tick(((ha * hb) >> 12) + ((ha + hb) >> 3));		// The dividing, and going over the digits to get there.
 		return x % y === 0n ? norm(x / y) : big_ratio(x, y);
 	}
 	return mixed("/", a, b);
@@ -939,12 +946,11 @@ function big_ratio(x, y) {
 		return 0;
 	}
 	let k = (hex_len(x) - hex_len(y)) * 4 - 68;
-	let top = k >= 0 ? x : x << BigInt(-k);
-	let bottom = k >= 0 ? y << BigInt(k) : y;
-	let q = top / bottom;
+	let top = k >= 0 ? x >> BigInt(k) : x << BigInt(-k);		// x is cut down to y's size and a little more, not y built up to x's.
+	let q = top / y;
 	let r;
 	if (q.toString(2).length + k > -1022) {
-		if (top % bottom !== 0n) {
+		if (top % y !== 0n || (k > 0 && (top << BigInt(k)) !== x)) {
 			q |= 1n;
 		}
 		r = scale(Number(q), k);
@@ -1014,7 +1020,7 @@ function expt(a, b) {
 			return 1;
 		}
 		if (a == -1) {								// From the exponent itself: as a double, a big one has lost its last bit.
-			return BigInt(b) % 2n !== 0n ? -1 : 1;
+			return is_odd(b) ? -1 : 1;
 		}
 		if (a == 0) {
 			return b > 0 ? 0 : fail("expt: 0 to a negative power is a division by zero.");
@@ -1024,6 +1030,7 @@ function expt(a, b) {
 		// else is worked out, at most a few percent over the limit, and norm decides.
 		let n = b < 0 ? -Number(b) : Number(b);
 		let hex = typeof a === "bigint" ? hex_len(a < 0n ? -a : a) : 0;
+		tick((hex + hex_len(b)) >> 3);				// For looking at them, whatever comes of it.
 		let least = (typeof a === "bigint" ? (hex - 1) * 4 : Math.log2(Math.abs(a)) * (1 - 1e-12)) * n;
 		if (b < 0 && !(least <= 1100)) {
 			return 0;
@@ -1041,16 +1048,19 @@ function expt(a, b) {
 	}
 	let x = Number(a);
 	if (typeof b === "bigint" && x < 0) {			// Whether it's odd decides the sign, and only the exponent itself can say.
+		tick(hex_len(b) >> 3);
 		let r = Math.pow(-x, Number(b));
-		return b % 2n !== 0n ? -r : r;
+		return is_odd(b) ? -r : r;
 	}
 	return Math.pow(x, Number(b));
 }
 
 // a to the power b, for a whole number too big to be a double and a b that isn't exact: the
-// result may still be an ordinary number, as a square root is. With a as m * 2 ** k, it's
+// result may still be an ordinary number, as a square root is. Where b is a fraction with a small
+// power of two beneath it (a half, a quarter, three eighths), that's a root of a whole number,
+// and big_root gives the nearest double. Otherwise, with a as m * 2 ** k, it's
 // m ** b * 2 ** (k * b), and k * b is split, exactly, into a whole part, which only scales the
-// answer, and a fraction.
+// answer, and a fraction: near enough, for an exponent that is itself only near what was meant.
 
 function big_power(a, b) {
 	if (!Number.isFinite(b)) {
@@ -1060,18 +1070,62 @@ function big_power(a, b) {
 		return Number.isInteger(b) ? big_power(-a, b) : NaN;
 	}
 	let k = a.toString(2).length - 1;
-	tick(32 + (k >> 4));
-	let m = Number(a >> BigInt(Math.max(0, k - 63))) / 2 ** Math.min(k, 63);		// From 1 up to 2.
+	tick(32 + (k >> 3));
 	let [n, d] = as_ratio(b);
+	while (d > 1n && (n & 1n) === 0n) {				// In lowest terms.
+		n >>= 1n;
+		d >>= 1n;
+	}
+	let whole = n * BigInt(k) / d;					// The result is 2 to this power, at the least.
+	if (whole > 1100n || whole < -1100n) {
+		return whole > 0n ? Infinity : 0;
+	}
+	if (d > 1n && d <= 64n) {
+		return big_root(a, Number(n), Number(d));
+	}
+	let m = big_ratio(a, 1n << BigInt(k));			// From 1 up to 2.
 	n *= BigInt(k);
-	let whole = n / d;
+	whole = n / d;
 	if (n < 0n && n % d !== 0n) {
 		whole -= 1n;								// Rounded down, so the fraction is from 0 up to 1.
 	}
-	if (whole > 3000n || whole < -3000n) {
-		return whole > 0n ? Infinity : 0;
-	}
 	return scale(Math.pow(m, b) * Math.pow(2, big_ratio(n - whole * d, d)), Number(whole));
+}
+
+// x ** (n / d) as the nearest double, for a whole number x above 0, a whole number n other than
+// 0, and d a power of two from 2 to 64. It's the d-th root of x ** n, taken as whole numbers: the
+// power is shifted to leave a root of about 70 bits, the root is taken by square roots, each
+// rounded down (which comes to the d-th root, rounded down), and its lowest bit stands for
+// anything lost on the way, so the one rounding, to a double, goes the right way. For a negative
+// n, the root is of a big power of two divided by x ** -n. The caller sees that the power isn't
+// too big to work out.
+
+function big_root(x, n, d) {
+	let p = x ** BigInt(Math.abs(n));
+	let bits = p.toString(2).length;
+	tick((bits >> 3) + Math.floor(bits * bits / 65536));
+	let shift = n > 0 ? 70 - Math.ceil(bits / d) : 70 + Math.ceil(bits / d);		// The root comes out times 2 to this power.
+	let by = BigInt(Math.abs(shift) * d);
+	let from;
+	let lost;
+	if (n < 0) {
+		from = (1n << by) / p;
+		lost = (1n << by) % p !== 0n;
+	} else if (shift >= 0) {
+		from = p << by;
+		lost = false;
+	} else {
+		from = p >> by;
+		lost = (from << by) !== p;
+	}
+	let root = from;
+	for (let i = d; i > 1; i /= 2) {
+		root = big_isqrt(root);
+	}
+	if (lost || root ** BigInt(d) !== from) {
+		root |= 1n;
+	}
+	return scale(Number(root), -shift);
 }
 
 function expt_mod(base, exponent, modulus) {
@@ -1132,11 +1186,7 @@ function square_root(x) {
 		return Math.sqrt(x);
 	}
 	let r = big_isqrt(x);
-	if (r * r === x) {
-		return norm(r);
-	}
-	let approx = Math.sqrt(Number(x));
-	return Number.isFinite(approx) ? approx : Number(r);
+	return r * r === x ? norm(r) : big_root(x, 1, 2);
 }
 
 function round_even(x) {
@@ -1413,13 +1463,13 @@ function call(fn, args) {
 	return new Node(CALL, fn, args);
 }
 
-// A function. The names its body defines are its own from the start of each call, beside its
-// parameters, with no value until their defines are reached (see NO_VALUE). So a body's names are
-// settled by how it's written, as in Scheme: one never means something outside for a while and
-// then the body's own, and reading one too soon is an error, not a look outside.
+// A function. locals: the names its body defines, which are its own from the start of each call,
+// beside its parameters, with no value until their defines are reached (see NO_VALUE). So a
+// body's names are settled by how it's written, as in Scheme: one never means something outside
+// for a while and then the body's own, and reading one too soon is an error, not a look outside.
 
-function lambda(names, body, name = "", self = null) {
-	let locals = defined_in(body, []).filter((sym, i, all) => !names.includes(sym) && all.indexOf(sym) === i);
+function lambda(names, body, name = "", self = null, locals = []) {
+	locals = locals.filter((sym, i) => !names.includes(sym) && locals.indexOf(sym) === i);
 	let n = new Node(LAMBDA, locals.length > 0 ? names.concat(locals) : names, false, body);
 	n.params = names.length;
 	n.name = name;
@@ -1427,15 +1477,25 @@ function lambda(names, body, name = "", self = null) {
 	return n;
 }
 
-// The names a body defines: by the forms of the body itself, and of any begin among them, which
-// are part of it. A define inside an if or the like is made when it's reached, as at the top level.
+// The names a body defines: by the forms of the body itself, as written, and of any begin among
+// them, which are part of it. A define inside anything else (an if, a cond, a when) is made when
+// it's reached, as every define at the top level is. Going by what's written, and not by what it
+// compiles to, keeps that true of a form that happens to compile to nothing but its one define,
+// as (cond (else (define x 1))) does.
 
-function defined_in(node, out) {
-	if (node.op === DEFINE) {
-		out.push(node.a);
-	} else if (node.op === SEQ) {
-		for (let part of node.a) {
-			defined_in(part, out);
+function body_names(list, out = []) {
+	for (let p = list; p instanceof Pair; p = p.cdr) {
+		let form = p.car;
+		if (!(form instanceof Pair) || !(form.car instanceof Sym) || !form.car.special || !(form.cdr instanceof Pair)) {
+			continue;
+		}
+		if (form.car.name === "define") {
+			let target = form.cdr.car instanceof Pair ? form.cdr.car.car : form.cdr.car;
+			if (target instanceof Sym && !target.special) {
+				out.push(target);
+			}
+		} else if (form.car.name === "begin") {
+			body_names(form.cdr, out);
 		}
 	}
 	return out;
@@ -1493,7 +1553,7 @@ function compile_lambda(name, params, body, x) {
 	if (!(body instanceof Pair)) {
 		fail(`A function needs a body: ${brief(x, 120)}`);
 	}
-	let n = lambda(no_repeats(names, x), seq(compile_each(body, x)), name);
+	let n = lambda(no_repeats(names, x), seq(compile_each(body, x)), name, null, body_names(body));
 	n.b = p !== NIL;
 	return n;
 }
@@ -1641,10 +1701,10 @@ function compile_special(name, x, p) {
 					malformed(x);
 				}
 				let {names, inits} = compile_bindings(p.cdr.car, x);
-				return call(lambda(names, compile_body(p.cdr.cdr, x), self.name, self), inits);
+				return call(lambda(names, compile_body(p.cdr.cdr, x), self.name, self, body_names(p.cdr.cdr)), inits);
 			}
 			let {names, inits} = compile_bindings(p.car, x);
-			return call(lambda(names, compile_body(p.cdr, x)), inits);
+			return call(lambda(names, compile_body(p.cdr, x), "", null, body_names(p.cdr)), inits);
 		}
 
 		case "let*": {									// One let inside another, so each binding sees those before it.
@@ -1653,10 +1713,11 @@ function compile_special(name, x, p) {
 			}
 			let {names, inits} = compile_bindings(p.car, x, false, true);
 			let n = compile_body(p.cdr, x);
+			let locals = body_names(p.cdr).filter(sym => !names.includes(sym));		// The body is the innermost let's; a name any of them binds is already there.
 			for (let i = names.length - 1; i >= 0; i--) {
-				n = call(lambda([names[i]], n), [inits[i]]);
+				n = call(lambda([names[i]], n, "", null, i === names.length - 1 ? locals : []), [inits[i]]);
 			}
-			return names.length > 0 ? n : call(lambda([], n), []);
+			return names.length > 0 ? n : call(lambda([], n, "", null, locals), []);
 		}
 
 		// Every name is there from the start, with no value, and is then given its value, in order,
@@ -1673,7 +1734,7 @@ function compile_special(name, x, p) {
 			let {names, inits} = compile_bindings(p.car, x);
 			let body = names.map((sym, i) => new Node(SET, sym, inits[i]));
 			body.push(compile_body(p.cdr, x));
-			return call(lambda(names, seq(body)), names.map(() => constant(NO_VALUE)));
+			return call(lambda(names, seq(body), "", null, body_names(p.cdr)), names.map(() => constant(NO_VALUE)));
 		}
 
 		case "cond": {									// Built from the last clause back, so a long cond is a chain of ifs.
@@ -2389,12 +2450,13 @@ def("atan", 1, 2, (a) => {
 	if (typeof y !== "bigint" && typeof x !== "bigint") {
 		return Math.atan2(y, x);
 	}
-	if (x != 0 && (typeof y === "bigint" || Number.isFinite(y)) && (typeof x === "bigint" || Number.isFinite(x))) {
+	let past = (v) => typeof v === "bigint" && !Number.isFinite(Number(v));		// Too big to be a double.
+	if ((past(y) || past(x)) && x != 0 && (typeof y === "bigint" || Number.isFinite(y)) && (typeof x === "bigint" || Number.isFinite(x))) {
 		let angle = Math.atan(Number(divide(y, x)));		// From their ratio, which is an ordinary number even when they aren't.
-		return x > 0 ? angle : angle + (y < 0 ? -Math.PI : Math.PI);
+		return x > 0 ? angle : angle + (y < 0 || Object.is(y, -0) ? -Math.PI : Math.PI);
 	}
-	let finite = (v) => typeof v === "bigint" ? (v < 0n ? -1e308 : 1e308) : v;		// Beside a zero, an infinity or a NaN, only its sign matters.
-	return Math.atan2(finite(y), finite(x));
+	let within = (v) => typeof v !== "bigint" ? v : (past(v) ? (v < 0n ? -1e308 : 1e308) : Number(v));		// One past a double's range is here beside an infinity or a NaN, where only its sign matters.
+	return Math.atan2(within(y), within(x));
 });
 math_fn("exact->inexact inexact", (x) => x);
 
@@ -2418,8 +2480,8 @@ def("nan?", 1, 1, (a) => Number.isNaN(a[0]));
 
 for (let [name, test, want] of [
 	["zero?", (x) => x == 0, "a number"], ["positive?", (x) => x > 0, "a number"], ["negative?", (x) => x < 0, "a number"],
-	["even?", (x) => typeof x === "bigint" ? x % 2n === 0n : x % 2 === 0, "a whole number"],
-	["odd?", (x) => typeof x === "bigint" ? x % 2n !== 0n : x % 2 !== 0, "a whole number"],
+	["even?", (x) => !is_odd(x), "a whole number"],
+	["odd?", is_odd, "a whole number"],
 ]) {
 	def(name, 1, 1, (a) => {
 		if (want === "a number" ? !is_number(a[0]) : !is_integer(a[0])) {
@@ -2753,20 +2815,21 @@ def("list-index", 2, 2, (a) => {
 	return i < 0 ? false : i;
 });
 
-// (range n) is 0 to n-1; (range a b) is a to b-1; (range a b step) goes by step. With whole
-// numbers the count and every term are worked out exactly, however near they come to the edge of
-// what a double holds. Otherwise each term is start + i * step, as a double.
+// (range n) is 0 to n-1; (range a b) is a to b-1; (range a b step) goes by step. Each term is
+// (+ start (* i step)), as the program would work it out: exact, at any size, when the start and
+// the step are, and otherwise a double, rounded once.
+
+function run_term(start, i, step) {
+	return i === 0 ? start : arith("+", start, arith("*", i, step));		// The first is the start itself, whatever the step: 0 times an infinite one isn't a number.
+}
 
 function number_run(who, start, count, step) {
 	if (!Number.isInteger(count) || count < 0 || count > LIMITS.vector * 10) {
 		fail(`${who} would make ${brief(count)} numbers; it can make from 0 to ${(LIMITS.vector * 10).toLocaleString("en-US")}.`);
 	}
-	let exact = is_exact(start) && is_exact(step);
-	let from = Number(start);
-	let by = Number(step);
 	let out = [];
 	for (let i = 0; i < count; i++) {
-		out.push(exact ? arith("+", start, arith("*", i, step)) : run_term(from, i, by));
+		out.push(run_term(start, i, step));
 		if (out.length % CHECK_EVERY === 0) {
 			tick(CHECK_EVERY);						// A step for each, charged as it goes.
 		}
@@ -2775,29 +2838,38 @@ function number_run(who, start, count, step) {
 	return list_from(out);
 }
 
-function run_term(start, i, step) {
-	return i === 0 ? start : start + i * step;		// The first is the start itself, whatever the step: 0 times an infinite one isn't a number.
-}
-
-// How many terms a range has: those before the end, which isn't one of them.
+// How many terms a range has: those before the end, which isn't one of them. Worked out exactly,
+// from all three as ratios of whole numbers, which is the answer when the terms are exact. When
+// they're doubles, rounding can put a term on the other side of the end from where its exact
+// value would be (7 times 0.01 comes to 0.07, to the bit), so the terms at the edge are then asked.
 
 function range_count(start, end, step) {
-	if (is_exact(start) && is_exact(end) && is_exact(step)) {
-		let distance = BigInt(end) - BigInt(start);
-		let by = BigInt(step);
+	let finite = (v) => typeof v === "bigint" || Number.isFinite(v);
+	let n;
+	if (finite(start) && finite(end) && finite(step)) {
+		let size = (v) => typeof v === "bigint" ? hex_len(v) : (Number.isSafeInteger(v) ? 0 : 128);		// Nothing for small whole numbers, which is nearly every range.
+		tick((size(start) + size(end) + size(step)) >> 3);
+		let [sn, sd] = as_ratio(start);
+		let [en, ed] = as_ratio(end);
+		let [pn, pd] = as_ratio(step);
+		let distance = (en * sd - sn * ed) * pd;		// (end - start) / step is distance / by.
+		let by = ed * sd * pn;
 		if (distance === 0n || (distance > 0n) !== (by > 0n)) {
 			return 0;
 		}
-		return Number(distance / by + (distance % by === 0n ? 0n : 1n));
-	}
-	// With doubles, the division only says about how many: rounding can leave it one out either
-	// way, and (range 0 0.07 0.01) would then include 0.07. So the terms themselves are asked.
-	start = Number(start);
-	end = Number(end);
-	step = Number(step);
-	let n = Math.max(0, Math.ceil((end - start) / step));
-	if (!(n <= LIMITS.vector * 10)) {
-		return n;									// Too many, or not a number: number_run says so.
+		let count = distance / by + (distance % by === 0n ? 0n : 1n);
+		if (count > BigInt(LIMITS.vector * 10)) {
+			return Number(count);					// Too many: number_run says so.
+		}
+		n = Number(count);
+		if (is_exact(start) && is_exact(step)) {
+			return n;								// The terms are exact, so that's how many.
+		}
+	} else {
+		n = Math.max(0, Math.ceil((Number(end) - Number(start)) / Number(step)));
+		if (!(n <= LIMITS.vector * 10)) {
+			return n;								// Too many, or not a number: number_run says so.
+		}
 	}
 	let before = (i) => step > 0 ? run_term(start, i, step) < end : run_term(start, i, step) > end;
 	while (n > 0 && !before(n - 1)) {
@@ -3096,33 +3168,39 @@ def("hash-set! hash-table-set!", 3, 3, (a) => {
 	return VOID;
 });
 
-// With no entry: the default, or what the default gives if it's a function that can be called
-// with no arguments, whether one of the program's or a built-in, like list. A function that needs
-// arguments is the default itself, as a table of functions would want.
+// With no entry: the default. Under Racket's names, and SRFI 69's hash-table-ref and
+// hash-table-update!, a default that's a function is called for the value, as theirs is, if it
+// can be called with no arguments, whether it's one of the program's or a built-in, like list;
+// one that needs arguments is the default itself. Under SRFI 69's /default names the default is
+// always the value itself, as it is there: the way to have a function for a default.
 
-function hash_default(who, a, at) {
+function hash_default(who, a, at, call) {
 	if (a.length <= at) {
 		fail(`${who}: there's no entry for ${brief(a[1])}. Give a default as a last argument to get that back instead.`);
 	}
 	let d = a[at];
-	let callable = d instanceof Lambda ? d.node.params === (d.node.b ? 1 : 0) : d instanceof Prim && d.min === 0;
+	let callable = call && (d instanceof Lambda ? d.node.params === (d.node.b ? 1 : 0) : d instanceof Prim && d.min === 0);
 	return callable ? apply_fn(d, []) : d;
 }
 
-def("hash-ref hash-table-ref hash-table-ref/default", 2, 3, (a) => {
-	let entry = need_hash("hash-ref", a[0]).map.get(hash_key(a[1]));
-	return entry ? entry[1] : hash_default("hash-ref", a, 2);
-});
-def("hash-update! hash-table-update! hash-table-update!/default", 3, 4, (a) => {
-	let h = need_hash("hash-update!", a[0]);
-	let f = need_fn("hash-update!", a[2]);
-	let key = hash_key(a[1]);
-	let entry = h.map.get(key);
-	let kept = entry ? entry[0] : key_copy(a[1]);		// Now, as hash_key saw it: the functions about to be called could change it.
-	let value = apply_fn(f, [entry ? entry[1] : hash_default("hash-update!", a, 3)]);
-	h.map.set(key, [kept, value]);
-	return VOID;
-});
+for (let [names, call] of [["hash-ref hash-table-ref", true], ["hash-table-ref/default", false]]) {
+	def(names, 2, 3, (a) => {
+		let entry = need_hash("hash-ref", a[0]).map.get(hash_key(a[1]));
+		return entry ? entry[1] : hash_default("hash-ref", a, 2, call);
+	});
+}
+for (let [names, call] of [["hash-update! hash-table-update!", true], ["hash-table-update!/default", false]]) {
+	def(names, 3, 4, (a) => {
+		let h = need_hash("hash-update!", a[0]);
+		let f = need_fn("hash-update!", a[2]);
+		let key = hash_key(a[1]);
+		let entry = h.map.get(key);
+		let kept = entry ? entry[0] : key_copy(a[1]);		// Now, as hash_key saw it: the functions about to be called could change it.
+		let value = apply_fn(f, [entry ? entry[1] : hash_default("hash-update!", a, 3, call)]);
+		h.map.set(key, [kept, value]);
+		return VOID;
+	});
+}
 def("hash-has-key? hash-table-exists? hash-table-contains?", 2, 2, (a) => need_hash("hash-has-key?", a[0]).map.has(hash_key(a[1])));
 def("hash-remove! hash-table-delete!", 2, 2, (a) => {
 	need_hash("hash-remove!", a[0]).map.delete(hash_key(a[1]));
@@ -3278,7 +3356,7 @@ const CODE_LINES = 1000000;					// With a file, the code's lines are numbered fr
 function run_lisp(code, opts = {}) {
 
 	let file = opts.file || null;
-	let no_run = (error) => ({ok: false, error, line: 0, source: null, output: "", output_cut: false, steps: 0});
+	let no_run = (error) => ({ok: false, error, line: 0, source: null, output: "", output_cut: false, steps: 0, checks: 0, bug: false});
 	let too_long = (what, n, max) => no_run(`${what} is too long (${n.toLocaleString("en-US")} characters; at most ${max.toLocaleString("en-US")}).`);
 
 	if (file && (code === undefined || code === null || (typeof code === "string" && !code.trim()))) {
