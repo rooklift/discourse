@@ -631,7 +631,7 @@ function run_program(input, random_int, storages) {
 	}
 
 	let r = run_lisp(input.code, {random_int, file});
-	let code = typeof input.code === "string" && input.code.trim() ? input.code.trim() : "";
+	let code = typeof input.code === "string" && input.code.trim() ? input.code.trimEnd() : "";		// With any blank lines it starts with: errors count them.
 	let lines = (file && file.text.trim() ? count_lines(file.text) : 0) + (code ? count_lines(code) : 0);
 	let sources = [file ? `${file.name}${in_folder}` : "", code ? one_line(code, 60) : ""].filter(Boolean);
 	let what = `a Lisp program${sources.length > 0 ? `, ${sources.join(", then ")} (${lines === 1 ? "1 line" : `${lines} lines`}, ${thousands(r.steps)} step${r.steps === 1 ? "" : "s"})` : ""}`;
@@ -646,7 +646,7 @@ function run_program(input, random_int, storages) {
 		if (file) {
 			blocks.push(file.text.length > LISP_LIMITS.code
 				? `; ${file.name}${in_folder}: ${thousands(file.text.length)} characters, not copied here`
-				: `; ${file.name}${in_folder}, as it was when it ran\n${file.text.trim()}`);
+				: `; ${file.name}${in_folder}, as it was when it ran\n${file.text.trimEnd()}`);
 		}
 		if (code) {
 			blocks.push(code);

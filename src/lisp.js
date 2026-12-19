@@ -640,14 +640,18 @@ function quote_string(s) {
 
 const QUOTE_MARKS = {"quote": "'", "quasiquote": "`", "unquote": ",", "unquote-splicing": ",@"};
 
-// Returns {text, cut}: at most max characters, and whether there was more. Stops as soon as it
-// has enough, so printing something huge (or a vector that holds itself) costs no more.
+// Returns {text, cut, deep}: at most max characters, whether there was more, and whether anything
+// nested too deeply was left as "...". Stops as soon as it has enough, so printing something huge
+// (or a vector that holds itself) costs no more. charge: a step for each item of a list, vector
+// or hash table it goes through. That's for text a program asks for, which it can ask for as
+// often as it likes; what's printed is bounded by the output limit, and a message by its length.
 
-function show(value, write = true, max = LIMITS.value) {
+function show(value, write = true, max = LIMITS.value, charge = false) {
 
 	let parts = [];
 	let length = 0;
 	let cut = false;
+	let deep = false;
 
 	function put(s) {
 		if (cut) {
@@ -667,6 +671,9 @@ function show(value, write = true, max = LIMITS.value) {
 		for (let i = 0; i < items.length && !cut; i++) {
 			if (i > 0) {
 				put(" ");
+			}
+			if (charge) {
+				tick(1);
 			}
 			go(items[i], depth + 1);
 		}
@@ -693,6 +700,7 @@ function show(value, write = true, max = LIMITS.value) {
 			put(name ? `#<function ${name}>` : "#<function>");
 		} else if (depth > 50) {
 			put("...");
+			deep = true;
 		} else if (v instanceof Pair) {
 			if (v.car instanceof Sym && Object.hasOwn(QUOTE_MARKS, v.car.name) && v.cdr instanceof Pair && v.cdr.cdr === NIL) {
 				put(QUOTE_MARKS[v.car.name]);
@@ -701,6 +709,9 @@ function show(value, write = true, max = LIMITS.value) {
 			}
 			put("(");
 			for (;;) {
+				if (charge) {
+					tick(1);
+				}
 				go(v.car, depth + 1);
 				v = v.cdr;
 				if (v === NIL || cut) {
@@ -727,6 +738,9 @@ function show(value, write = true, max = LIMITS.value) {
 				}
 				put(first ? "(" : " (");
 				first = false;
+				if (charge) {
+					tick(1);
+				}
 				go(key, depth + 1);
 				put(" . ");
 				go(val, depth + 1);
@@ -739,7 +753,7 @@ function show(value, write = true, max = LIMITS.value) {
 	}
 
 	go(value, 0);
-	return {text: parts.join(""), cut};
+	return {text: parts.join(""), cut, deep};
 }
 
 function brief(v, max = 60) {				// For error messages.
@@ -859,9 +873,16 @@ function arith(op, a, b) {
 	}
 	need_numbers(op, a, b);
 	if (is_exact(a) && is_exact(b)) {
+		if (op === "*" && (a === 0 || b === 0)) {		// A zero keeps its sign, as it does times a small number: atan can tell -0 from 0.
+			return sign_of(a) * sign_of(b);
+		}
 		return exact_op(op, a, b);
 	}
 	return mixed(op, a, b);
+}
+
+function sign_of(x) {							// 1 or -1 for a BigInt; a double as it is.
+	return typeof x === "bigint" ? (x < 0n ? -1 : 1) : x;
 }
 
 // A finite double as two whole numbers, [n, d], with the double exactly n / d (d a power of two).
@@ -921,6 +942,9 @@ function divide(a, b) {
 		return a / b;
 	}
 	if (is_exact(a) && is_exact(b)) {
+		if (a === 0) {
+			return a / sign_of(b);					// A zero, with its sign.
+		}
 		let x = BigInt(a);
 		let y = BigInt(b);
 		let ha = hex_len(a);
@@ -1043,7 +1067,7 @@ function expt(a, b) {
 		let power = BigInt(a) ** BigInt(b < 0 ? -b : b);
 		return b < 0 ? big_ratio(1n, power) : norm(power);		// 1 over the exact power: nothing is rounded but the answer.
 	}
-	if (typeof a === "bigint" && !Number.isFinite(Number(a))) {
+	if (typeof a === "bigint" && typeof b === "number") {
 		return big_power(a, b);
 	}
 	let x = Number(a);
@@ -1055,16 +1079,17 @@ function expt(a, b) {
 	return Math.pow(x, Number(b));
 }
 
-// a to the power b, for a whole number too big to be a double and a b that isn't exact: the
-// result may still be an ordinary number, as a square root is. Where b is a fraction with a small
+// a to the power b, for a BigInt and a b that isn't exact. Where b is a fraction with a small
 // power of two beneath it (a half, a quarter, three eighths), that's a root of a whole number,
-// and big_root gives the nearest double. Otherwise, with a as m * 2 ** k, it's
-// m ** b * 2 ** (k * b), and k * b is split, exactly, into a whole part, which only scales the
-// answer, and a fraction: near enough, for an exponent that is itself only near what was meant.
+// and big_root gives the nearest double: making a double of a first would round twice, and the
+// square root of a square would miss. Otherwise the exponent is itself only near what was meant,
+// and near enough will do: Math.pow, if a is within a double's range; if not, with a as
+// m * 2 ** k, it's m ** b * 2 ** (k * b), and k * b is split, exactly, into a whole part, which
+// only scales the answer, and a fraction.
 
 function big_power(a, b) {
 	if (!Number.isFinite(b)) {
-		return Math.pow(a < 0n ? -Infinity : Infinity, b);
+		return Math.pow(Number(a), b);
 	}
 	if (a < 0n) {									// The sign is lost in the size; a fractional power of a negative number isn't a number here.
 		return Number.isInteger(b) ? big_power(-a, b) : NaN;
@@ -1082,6 +1107,9 @@ function big_power(a, b) {
 	}
 	if (d > 1n && d <= 64n) {
 		return big_root(a, Number(n), Number(d));
+	}
+	if (Number.isFinite(Number(a))) {
+		return Math.pow(Number(a), b);
 	}
 	let m = big_ratio(a, 1n << BigInt(k));			// From 1 up to 2.
 	n *= BigInt(k);
@@ -1125,7 +1153,7 @@ function big_root(x, n, d) {
 	if (lost || root ** BigInt(d) !== from) {
 		root |= 1n;
 	}
-	return scale(Number(root), -shift);
+	return shift > 0 ? big_ratio(root, 1n << BigInt(shift)) : scale(Number(root), -shift);		// Dividing rounds once, however small the result; scaling up is exact.
 }
 
 function expt_mod(base, exponent, modulus) {
@@ -1259,6 +1287,22 @@ function need_radix(who, r) {
 // two values and -1, or two vectors and how far along them the comparing has got, so a vector
 // costs one entry however long it is.
 
+// The same thing: what eq? and eqv? ask, and where equal? ends up for anything that isn't a
+// list or a vector. A NaN is the same as a NaN here, as it is for a hash key, for case, and for
+// delete-duplicates, which goes by keys; only = says a NaN isn't equal to itself. 0 and -0 are
+// the same everywhere.
+
+function same(a, b) {
+	if (typeof a === "string" && typeof b === "string") {
+		if (a.length !== b.length) {
+			return false;
+		}
+		tick(a.length >> 10);						// Two long strings of one length are gone through to the end, or to where they differ.
+		return a === b;
+	}
+	return a === b || (a !== a && b !== b);
+}
+
 function is_equal(a, b) {
 	let todo = [a, b, -1];
 	while (todo.length > 0) {
@@ -1274,11 +1318,11 @@ function is_equal(a, b) {
 		}
 		for (;;) {
 			tick(1);
-			if (a === b) {
+			if (same(a, b)) {
 				break;
 			}
 			if (a instanceof Pair && b instanceof Pair) {
-				if (a.car !== b.car) {
+				if (typeof a.car === "string" || a.car !== b.car) {		// Strings go round, to be compared where that's paid for.
 					todo.push(a.car, b.car, -1);
 				}
 				a = a.cdr;
@@ -1731,10 +1775,13 @@ function compile_special(name, x, p) {
 			if (!(p instanceof Pair)) {
 				malformed(x);
 			}
+			// The body is a scope of its own inside that one, as a let's is: what it defines is the body's,
+			// and no value outside it, nor any function made there, sees those names.
 			let {names, inits} = compile_bindings(p.car, x);
-			let body = names.map((sym, i) => new Node(SET, sym, inits[i]));
-			body.push(compile_body(p.cdr, x));
-			return call(lambda(names, seq(body), "", null, body_names(p.cdr)), names.map(() => constant(NO_VALUE)));
+			let steps = names.map((sym, i) => new Node(SET, sym, inits[i]));
+			let locals = body_names(p.cdr).filter(sym => !names.includes(sym));
+			steps.push(call(lambda([], compile_body(p.cdr, x), "", null, locals), []));
+			return call(lambda(names, seq(steps)), names.map(() => constant(NO_VALUE)));
 		}
 
 		case "cond": {									// Built from the last clause back, so a long cond is a chain of ifs.
@@ -1861,30 +1908,36 @@ function compile_quasi(x, level) {
 	if (!(x instanceof Pair)) {
 		return constant(x);
 	}
-	if (x.car === S.sym_unquote || x.car === S.sym_quasiquote || (x.car === S.sym_splice && level > 1)) {
-		if (!(x.cdr instanceof Pair) || x.cdr.cdr !== NIL) {
+	if (x.car === S.sym_unquote || x.car === S.sym_quasiquote || x.car === S.sym_splice) {
+		if (!quasi_form(x)) {
 			malformed(x);
 		}
-		if (x.car === S.sym_unquote && level === 1) {
+		if (level === 1 && x.car === S.sym_unquote) {
 			return compile(x.cdr.car, x.cdr.line);
 		}
-		return quasi_cons(constant(x.car), quasi_cons(compile_quasi(x.cdr.car, level + (x.car === S.sym_quasiquote ? 1 : -1)), constant(NIL)));
+		if (level === 1 && x.car === S.sym_splice) {		// One that's an item of a list or a vector never gets here: see quasi_items.
+			fail(`,@ puts the items of a list into the list or vector around it, so it can't stand alone or come after a dot: ${brief(x, 80)}`);
+		}
+		// Kept as written, with what's inside it one level further in or out. That's one item of
+		// the list (unquote x) is, so at the level where it counts it can be a splice: `(a `(b ,,@c))
+		let inside = level + (x.car === S.sym_quasiquote ? 1 : -1);
+		return quasi_cons(constant(x.car), quasi_items([x.cdr.car], constant(NIL), inside));
 	}
 	let items = [];
 	let p = x;
 	let n;
 	for (;; p = p.cdr) {
-		if (!(p instanceof Pair)) {
-			n = constant(p);
-			break;
-		}
-		if (p.car === S.sym_unquote) {					// A dotted tail: (a . ,b)
+		if (!(p instanceof Pair) || (p !== x && quasi_form(p))) {		// The end; or a dotted tail, as (a . ,b) is (a unquote b). A vector there is gone into too.
 			n = compile_quasi(p, level);
 			break;
 		}
 		items.push(p.car);
 	}
 	return quasi_items(items, n, level);
+}
+
+function quasi_form(p) {						// (unquote x), (unquote-splicing x) or (quasiquote x): what ,x ,@x and `x are read as.
+	return (p.car === S.sym_unquote || p.car === S.sym_splice || p.car === S.sym_quasiquote) && p.cdr instanceof Pair && p.cdr.cdr === NIL;
 }
 
 // The items of a list or a vector, in front of a tail. Only a list can be an unquote, being
@@ -1956,8 +2009,11 @@ function bind(f, args) {
 		args.length = n;
 		args.push(rest);
 	}
-	for (let i = node.params; i < node.a.length; i++) {
-		args.push(NO_VALUE);						// The names the body defines.
+	if (node.a.length > node.params) {
+		tick(node.a.length - node.params);			// The names the body defines: a slot each, made on every call.
+		for (let i = node.params; i < node.a.length; i++) {
+			args.push(NO_VALUE);
+		}
 	}
 	return new Env(node.a, args, f.env);
 }
@@ -2303,15 +2359,20 @@ function new_vector_size(who, n) {
 	return n;
 }
 
-// A value as display shows it (or as write does), to go into a string. If that's longer than a
-// string can be, it's an error, and never the first part passed off as the whole.
+// A value as display shows it (or as write does), to go into a string, which has to be all of
+// it: if that's longer than a string can be, or nested deeper than the printer goes (where what's
+// printed says "..."), it's an error, and never part of the value passed off as the whole. With a
+// max, the first max characters are all that's wanted, and all that's worked out.
 
-function display_text(v, write = false) {
+function display_text(v, write = false, max = null) {
 	if (typeof v === "string" && !write) {
-		return v;
+		return max === null ? v : v.slice(0, max);
 	}
-	let s = show(v, write, LIMITS.string);
-	if (s.cut) {
+	let s = show(v, write, max === null ? LIMITS.string : max, true);
+	if (s.deep) {
+		fail(`${brief(v, 40)} is nested more than 50 deep, which is too deep to write out as a string.`);
+	}
+	if (s.cut && max === null) {
 		fail(`${brief(v, 40)} comes to more than ${LIMITS.string.toLocaleString("en-US")} characters written out, which is the limit for a string.`);
 	}
 	return s.text;
@@ -2529,7 +2590,7 @@ def("random", 0, 1, (a) => {								// crypto.randomInt takes a range of up to 2
 // Booleans, symbols and comparing.
 
 def("not", 1, 1, (a) => a[0] === false);
-def("eq? eqv?", 2, 2, (a) => a[0] === a[1]);
+def("eq? eqv?", 2, 2, (a) => same(a[0], a[1]));
 def("equal?", 2, 2, (a) => is_equal(a[0], a[1]));
 def("boolean?", 1, 1, (a) => typeof a[0] === "boolean");
 def("symbol?", 1, 1, (a) => a[0] instanceof Sym);
@@ -2564,9 +2625,11 @@ def("list?", 1, 1, (a) => {
 	let p = a[0];
 	let n = 0;
 	for (; p instanceof Pair; p = p.cdr) {
-		n++;
+		if (++n % CHECK_EVERY === 0) {
+			tick(CHECK_EVERY);
+		}
 	}
-	tick(n);
+	tick(n % CHECK_EVERY);
 	return p === NIL;
 });
 
@@ -2596,8 +2659,11 @@ function drop(who, list, n) {
 			fail(`${who} was asked for position ${n}, but the list has only ${i} item${i === 1 ? "" : "s"}.`);
 		}
 		p = p.cdr;
+		if ((i + 1) % CHECK_EVERY === 0) {
+			tick(CHECK_EVERY);
+		}
 	}
-	tick(n);
+	tick(n % CHECK_EVERY);
 	return p;
 }
 
@@ -2626,11 +2692,11 @@ def("take", 2, 2, (a) => {
 	return list_from(items);
 });
 
-for (let [name, same] of [["memq memv", (x, y) => x === y], ["member", is_equal]]) {
+for (let [name, test] of [["memq memv", same], ["member", is_equal]]) {
 	def(name, 2, 2, (a) => {
 		for (let p = a[1]; p instanceof Pair; p = p.cdr) {
 			tick(1);
-			if (same(a[0], p.car)) {
+			if (test(a[0], p.car)) {
 				return p;
 			}
 		}
@@ -2638,11 +2704,11 @@ for (let [name, same] of [["memq memv", (x, y) => x === y], ["member", is_equal]
 	});
 }
 
-for (let [name, same] of [["assq assv", (x, y) => x === y], ["assoc", is_equal]]) {
+for (let [name, test] of [["assq assv", same], ["assoc", is_equal]]) {
 	def(name, 2, 2, (a) => {
 		for (let p = a[1]; p instanceof Pair; p = p.cdr) {
 			tick(1);
-			if (p.car instanceof Pair && same(a[0], p.car.car)) {
+			if (p.car instanceof Pair && test(a[0], p.car.car)) {
 				return p.car;
 			}
 		}
@@ -2816,20 +2882,39 @@ def("list-index", 2, 2, (a) => {
 });
 
 // (range n) is 0 to n-1; (range a b) is a to b-1; (range a b step) goes by step. Each term is
-// (+ start (* i step)), as the program would work it out: exact, at any size, when the start and
-// the step are, and otherwise a double, rounded once.
+// (+ start (* i step)), as the program would work it out, and they're all of a kind: exact, at
+// any size, when the start and the step are; otherwise every one a double, so that a sum which
+// happens to come out whole is made the double nearest it. Left exact, it could sit out of order
+// among its rounded neighbours, near a big number, and so on the wrong side of a range's end;
+// as doubles, the terms never go back on themselves. Returns a function from i to the term.
 
-function run_term(start, i, step) {
-	return i === 0 ? start : arith("+", start, arith("*", i, step));		// The first is the start itself, whatever the step: 0 times an infinite one isn't a number.
+function run_terms(start, step) {
+	if (is_exact(start) && is_exact(step)) {
+		return (i) => {
+			if (i === 0) {
+				return start;
+			}
+			let t = arith("+", start, arith("*", i, step));
+			if (typeof t === "bigint") {
+				tick(4);							// A big one is more work than the step each term costs.
+			}
+			return t;
+		};
+	}
+	return (i) => {
+		let t = i === 0 ? start : arith("+", start, arith("*", i, step));		// The first is the start itself, whatever the step: 0 times an infinite one isn't a number.
+		return typeof t === "bigint" ? Number(t) : t;
+	};
 }
 
 function number_run(who, start, count, step) {
 	if (!Number.isInteger(count) || count < 0 || count > LIMITS.vector * 10) {
 		fail(`${who} would make ${brief(count)} numbers; it can make from 0 to ${(LIMITS.vector * 10).toLocaleString("en-US")}.`);
 	}
+	let term = run_terms(start, step);
 	let out = [];
 	for (let i = 0; i < count; i++) {
-		out.push(run_term(start, i, step));
+		out.push(term(i));
 		if (out.length % CHECK_EVERY === 0) {
 			tick(CHECK_EVERY);						// A step for each, charged as it goes.
 		}
@@ -2838,13 +2923,17 @@ function number_run(who, start, count, step) {
 	return list_from(out);
 }
 
-// How many terms a range has: those before the end, which isn't one of them. Worked out exactly,
-// from all three as ratios of whole numbers, which is the answer when the terms are exact. When
-// they're doubles, rounding can put a term on the other side of the end from where its exact
-// value would be (7 times 0.01 comes to 0.07, to the bit), so the terms at the edge are then asked.
+// How many terms a range has: those whose exact values are before the end, less any at the top
+// that, as doubles, aren't. The first is worked out from all three as ratios of whole numbers,
+// and is the answer when the terms are exact. Rounding can put a double on the other side of
+// the end from its exact value (7 times 0.01 comes to 0.07, to the bit), and since the terms never
+// go back, it's only the last ones that need asking. With an infinite step there's no ratio to
+// take, and the terms are asked from the start.
 
 function range_count(start, end, step) {
 	let finite = (v) => typeof v === "bigint" || Number.isFinite(v);
+	let term = run_terms(start, step);
+	let before = (i) => step > 0 ? term(i) < end : term(i) > end;
 	let n;
 	if (finite(start) && finite(end) && finite(step)) {
 		let size = (v) => typeof v === "bigint" ? hex_len(v) : (Number.isSafeInteger(v) ? 0 : 128);		// Nothing for small whole numbers, which is nearly every range.
@@ -2870,13 +2959,12 @@ function range_count(start, end, step) {
 		if (!(n <= LIMITS.vector * 10)) {
 			return n;								// Too many, or not a number: number_run says so.
 		}
+		while (n <= LIMITS.vector * 10 && before(n)) {
+			n++;
+		}
 	}
-	let before = (i) => step > 0 ? run_term(start, i, step) < end : run_term(start, i, step) > end;
 	while (n > 0 && !before(n - 1)) {
 		n--;
-	}
-	while (n <= LIMITS.vector * 10 && before(n)) {
-		n++;
 	}
 	return n;
 }
@@ -2934,7 +3022,11 @@ function merge_sort(items, less) {
 
 function default_less(x, y) {
 	tick(1);
-	if ((is_number(x) && is_number(y)) || (typeof x === "string" && typeof y === "string")) {
+	if (is_number(x) && is_number(y)) {
+		return x < y;
+	}
+	if (typeof x === "string" && typeof y === "string") {
+		tick(Math.min(x.length, y.length) >> 8);		// As far as they're alike, which may be all the way.
 		return x < y;
 	}
 	fail(`sort can order numbers or strings by itself; for ${brief(x, 30)} and ${brief(y, 30)}, give it a function that says which comes first: (sort items less?).`);
@@ -3062,7 +3154,10 @@ def("string-copy", 1, 1, (a) => need_string("string-copy", a[0]));
 def("string-upcase char-upcase", 1, 1, (a) => new_string(need_string("string-upcase", a[0]).toUpperCase()));
 def("string-downcase char-downcase", 1, 1, (a) => new_string(need_string("string-downcase", a[0]).toLowerCase()));
 def("string-trim", 1, 1, (a) => new_string(need_string("string-trim", a[0]).trim()));
-def("string-reverse", 1, 1, (a) => new_string([...need_string("string-reverse", a[0])].reverse().join("")));
+def("string-reverse", 1, 1, (a) => {
+	tick(need_string("string-reverse", a[0]).length);
+	return new_string([...a[0]].reverse().join(""));
+});
 
 for (let [suffix, test] of [["=?", (x, y) => x === y], ["<?", (x, y) => x < y], [">?", (x, y) => x > y], ["<=?", (x, y) => x <= y], [">=?", (x, y) => x >= y]]) {
 	for (let [prefix, fold] of [["", false], ["-ci", true]]) {
@@ -3083,9 +3178,8 @@ for (let [suffix, test] of [["=?", (x, y) => x === y], ["<?", (x, y) => x < y], 
 }
 
 def("string->list", 1, 1, (a) => {
-	let chars = [...need_string("string->list", a[0])];
-	tick(chars.length);
-	return list_from(chars);
+	tick(need_string("string->list", a[0]).length);
+	return list_from([...a[0]]);
 });
 def("list->string", 1, 1, (a) => {
 	return join(items_of(a[0], "list->string").map(s => need_string("list->string", s)));
@@ -3109,10 +3203,19 @@ def("string-contains", 2, 2, (a) => {
 	let i = s.indexOf(need_string("string-contains", a[1]));
 	return i < 0 ? false : i;
 });
-def("string-prefix?", 2, 2, (a) => need_string("string-prefix?", a[1]).startsWith(need_string("string-prefix?", a[0])));
-def("string-suffix?", 2, 2, (a) => need_string("string-suffix?", a[1]).endsWith(need_string("string-suffix?", a[0])));
+def("string-prefix?", 2, 2, (a) => {
+	let s = need_string("string-prefix?", a[1]);
+	tick(need_string("string-prefix?", a[0]).length >> 5);
+	return s.startsWith(a[0]);
+});
+def("string-suffix?", 2, 2, (a) => {
+	let s = need_string("string-suffix?", a[1]);
+	tick(need_string("string-suffix?", a[0]).length >> 5);
+	return s.endsWith(a[0]);
+});
 def("string-split", 1, 2, (a) => {
 	let s = need_string("string-split", a[0]);
+	tick(s.length >> 3);
 	let parts;
 	if (a.length === 1) {
 		parts = s.trim() === "" ? [] : s.trim().split(/\s+/);
@@ -3120,7 +3223,7 @@ def("string-split", 1, 2, (a) => {
 		let sep = need_string("string-split", a[1]);
 		parts = sep === "" ? [...s] : s.split(sep);
 	}
-	tick(parts.length + (s.length >> 3));
+	tick(parts.length);
 	return list_from(parts);
 });
 def("string-join", 1, 2, (a) => {
@@ -3134,16 +3237,17 @@ def("string-replace", 3, 3, (a) => {
 	if (from === "") {
 		fail("string-replace needs something to look for: its second argument was the empty string.");
 	}
+	tick(s.length >> 3);
 	let parts = s.split(from);
 	tick(parts.length);
 	return join(parts, to);
 });
 for (let [name, left] of [["string-pad-left", true], ["string-pad-right", false]]) {
 	def(name, 2, 3, (a) => {
-		let s = typeof a[0] === "string" ? a[0] : display_text(a[0]);
 		let n = need_index(name, a[1], 0, LIMITS.string, "a width");
 		let ch = a.length > 2 ? need_char(name, a[2]) : " ";
-		return new_string(left ? s.slice(Math.max(0, s.length - n)).padStart(n, ch) : s.slice(0, n).padEnd(n, ch));
+		let s = left ? display_text(a[0]) : display_text(a[0], false, n);		// The end of it needs the whole; the start doesn't.
+		return new_string(left ? s.slice(Math.max(0, s.length - n)).padStart(n, ch) : s.padEnd(n, ch));
 	});
 }
 def("char->integer", 1, 1, (a) => need_char("char->integer", a[0]).codePointAt(0));
@@ -3213,9 +3317,8 @@ def("hash-clear! hash-table-clear!", 1, 1, (a) => {
 def("hash-count hash-table-count hash-table-size", 1, 1, (a) => need_hash("hash-count", a[0]).map.size);
 
 function hash_entries(who, h) {
-	let entries = [...need_hash(who, h).map.values()];
-	tick(entries.length);
-	return entries;
+	tick(need_hash(who, h).map.size);
+	return [...h.map.values()];
 }
 
 // A key is handed out as a copy, like the one kept: a vector in it is the program's to change,
@@ -3331,8 +3434,8 @@ def("help", 0, 0, () => {
 
 // ------------------------------------------------------------------------------------------------
 
-function count_lines(code) {
-	return code.trim().split("\n").length;
+function count_lines(code) {					// From the first line, blank or not, to the last with anything on it: as errors number them.
+	return code.trimEnd().split("\n").length;
 }
 
 // Runs a program. Never throws: returns
