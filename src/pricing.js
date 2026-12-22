@@ -2,7 +2,7 @@
 
 // Prices in dollars per million tokens, from https://platform.claude.com/docs/en/about-claude/pricing
 // https://ai.google.dev/gemini-api/docs/pricing and https://developers.openai.com/api/docs/pricing
-// (Claude and Gemini 4 prices checked November 2026, the rest October 2026; Gemini and OpenAI prices are the standard tier). A participant can override these with a "prices" object in config.json.
+// (Claude prices checked December 2026, Gemini 4 November 2026, the rest October 2026; Gemini and OpenAI prices are the standard tier). A participant can override these with a "prices" object in config.json.
 //
 // Each entry is a list of tiers. A request uses the first tier whose up_to is at least the
 // request's total prompt length (uncached input + cache reads + cache writes).
@@ -17,8 +17,14 @@ const PRICES = {
 	"claude-fable-5-1": [
 		{up_to: Infinity, input: 10, cache_write_5m: 12.5, cache_write_1h: 20, cache_read: 0.25, output: 50},
 	],
+	"claude-opus-5-6": [
+		{up_to: Infinity, input: 4, cache_write_5m: 5, cache_write_1h: 8, cache_read: 0.20, output: 20},
+	],
 	"claude-opus-5-5": [
 		{up_to: Infinity, input: 4, cache_write_5m: 5, cache_write_1h: 8, cache_read: 0.20, output: 20},
+	],
+	"claude-sonnet-5-6": [
+		{up_to: Infinity, input: 2, cache_write_5m: 2.5, cache_write_1h: 4, cache_read: 0.10, output: 10},
 	],
 	"claude-sonnet-5-5": [
 		{up_to: Infinity, input: 2, cache_write_5m: 2.5, cache_write_1h: 4, cache_read: 0.10, output: 10},
